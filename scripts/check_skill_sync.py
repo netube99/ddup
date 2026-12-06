@@ -130,8 +130,7 @@ def check_doc_cli_flags(errors: list[str]) -> None:
         *(DOCS_DIR / name for name in ("backend_guide.md", "factor_library.md",
          "factor_research.md", "strategy_guide.md", "strategy_patterns.md",
          "cli_and_research.md", "results_analysis.md", "ml_guide.md",
-         "live_guide.md", "development.md", "audit_checklist.md",
-         "review_protocol.md")),
+         "live_guide.md", "development.md", "review_protocol.md")),
     ]
     for source in sources:
         text = source.read_text(encoding="utf-8").replace("\\\n", " ")

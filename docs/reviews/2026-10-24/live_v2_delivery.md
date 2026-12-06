@@ -1,7 +1,7 @@
 # 2026-10-24 实盘 V2 重制交付记录
 
 授权：用户确认旧实盘从未使用、允许彻底重制（对话记录），方案与验收矩阵见
-[docs/live_redesign.md](../../live_redesign.md)。实施编排：S1 账户层与 S2
+[live_redesign.md](live_redesign.md)。实施编排：S1 账户层与 S2
 策略/计划层由 zcode/GLM-5.3 子代理完成（GLM-5.3 额度耗尽后由主控接替完成
 S2 收尾与 S3 集成）；本记录对应最终工作区 diff。
 

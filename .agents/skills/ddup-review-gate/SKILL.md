@@ -12,7 +12,7 @@ description: 对 ddup 代码变更进行有边界审查，登记可复现发现�
 
 ## 发现与处置
 
-1. 用[核查矩阵](../../../docs/audit_checklist.md)选择证据；先复现再定级，
+1. 用[核查矩阵](../../../docs/review_protocol.md#checklist)选择证据；先复现再定级，
    独立期望来自手算、原始数据或独立公式，不能调用被测实现生成答案。
 2. 每条 finding 包含 id/severity/rule/file/line/note；note 写触发、命令/测试、
    实际结果、独立期望与依据、影响对象。未复现猜测单列待验证。

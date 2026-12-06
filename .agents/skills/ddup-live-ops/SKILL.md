@@ -5,8 +5,7 @@ description: 操作 ddup 实盘 V2 账本的建账、每日对账、策略启用
 
 # 实盘 V2 账本操作
 
-先读[实盘指南](../../../docs/live_guide.md#workflow)与
-[重制契约](../../../docs/live_redesign.md)。确认账本路径、日期、券商输入与
+先读[实盘指南](../../../docs/live_guide.md#workflow)（完整验收契约按需查归档[重制契约](../../../docs/reviews/2026-10-24/live_redesign.md)）。确认账本路径、日期、券商输入与
 用户授权；研究/排错在副本执行。写命令（import/confirm/activate/accept/
 submit/fill 等）都可能写账；preview 与 status 只读。不连接券商、不下单。
 
@@ -17,7 +16,7 @@ submit/fill 等）都可能写账；preview 与 status 只读。不连接券商�
 2. 核对输出：clean 自动确认；`stored_candidate` 按 `pending_diffs` 补
    `cashflow`/`adjust-shares` 后 `confirm`，或 `--takeover --reason` 显式
    接管（差异转为收益缺口，不阻止交易）。
-3. `status` 查确认基准、投影、政策、在途订单与预留（sync 后立即生效）。
+3. `status` 查确认基准、投影与政策（`import`/`confirm` 后立即生效；加 `--with-session` 查启用策略、在途订单与预留）。
 4. `preview` 只读核对次日操作单（预算、依赖卖单、条件触发价、跳过原因），
    可 `--trial-yaml` 试算；核对后 `accept` 或 `skip --reason`。
 5. 按操作单人工执行：`submit` 确认已报单，`fill` 回报成交（费用逐项），

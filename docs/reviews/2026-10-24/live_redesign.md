@@ -1,7 +1,7 @@
 # 实盘 V2 重制方案与验收契约
 
 状态：已实施（2026-10-24，交付记录见
-[reviews/2026-10-24/live_v2_delivery.md](reviews/2026-10-24/live_v2_delivery.md)）。
+[live_v2_delivery.md](live_v2_delivery.md)）。
 本文件仍是验收基准；实施中的语义细化以交付记录为准。
 
 基线：`4f727e2c4fd65c5af2854d41a0455732b9b998fb`；启动时工作区干净。

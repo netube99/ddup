@@ -1,87 +1,44 @@
 # AGENTS.md — ddup
 
-A 股个股日频回测引擎，Python 3.12+、uv、hatchling。
-先按任务查 [文档导航](docs/index.md)，仅加载相关指南和 skill。
-本文只保留全局工作约束；功能细节的主入口是 [ARCHITECTURE.md](ARCHITECTURE.md)。
+A 股个股日频量化研究与回测引擎（Python 3.12+ / uv / DuckDB）。
+只加载当前任务所需入口；不预读无关文档或全部 skills。
 
-## 文件与范围
+## 按需路由
 
-- 用户扩展在 `adapters/`、顶层 `factors/`、`strategies/`；机制在 `btcore/`。
-  `research/` 是可导入工具库，`scripts/` 是 CLI，不能按名字假定 research 全部为纯函数。
-- 修改前读最近[验收记录](docs/reviews/README.md)及 `docs/review_backlog.yaml`，记录
-  commit、已有 diff、涉及路径、验收命令和完成条件。保留用户已有改动。
-- 普通修改只检查 diff 及直接调用链，不自动开启全仓审查、策略研究或优化。
-- 文件新增/迁移遵循 [目录归属](docs/repository_layout.md)；编辑后检查同目录 AGENTS。
-- 本机后端、因子库、私有策略/模型、研究状态、结果库、实盘账本不是缓存。
-  未经用户明确授权，不写真实账本、不改研究基线或线上策略；核验在副本执行。
+| 任务 | 先读 |
+| --- | --- |
+| 全站导航与 Skill 路由 | [docs/index.md](docs/index.md) |
+| 分层、生命周期、跨模块契约 | [ARCHITECTURE.md](ARCHITECTURE.md) |
+| 开发环境、目录归属、同步检查 | [docs/development.md](docs/development.md) |
+| 数据后端接入、对齐与失败模式 | [docs/backend_guide.md](docs/backend_guide.md) |
+| 因子定义、算子、物化域 | [docs/factor_library.md](docs/factor_library.md) |
+| 策略接口、YAML、条件单与撮合 | [docs/strategy_guide.md](docs/strategy_guide.md) · [模式](docs/strategy_patterns.md) |
+| ML 模型声明、训练与消费 | [docs/ml_guide.md](docs/ml_guide.md) |
+| CLI、因子研究与结果分析 | [docs/cli_and_research.md](docs/cli_and_research.md) · [研究](docs/factor_research.md) · [结果](docs/results_analysis.md) |
+| 实盘 V2 账本操作 | [docs/live_guide.md](docs/live_guide.md) |
+| 有边界审查、门禁与核查矩阵 | [docs/review_protocol.md](docs/review_protocol.md) · [backlog](docs/review_backlog.yaml) |
 
-## 必守设计契约
+## 全局硬约束
 
-完整语义与边界见[架构契约](ARCHITECTURE.md#contracts)。
+- **核心契约**（详见 [ARCHITECTURE.md](ARCHITECTURE.md#contracts)）：日期 `YYYYMMDD`；面板 `MultiIndex(trade_date, symbol)`；裸价用于撮合/成本/估值，`*_hfq = 裸价 × adj_factor` 用于价格因子/排名；T 决策 T+1 撮合（买入当日锁仓，不可当日条件卖；首日由前一交易日播种）；整日无 bar 仍做公司行为/结算/持仓计日与解锁，清 pending 与条件单、不调钩子；整窗无行情报错。
+- **因果与依赖**：历史查询经 `DataProvider` 锚点，不得绕过直查未来；财报/事件由数据层按公告可得日对齐；显式声明的列/因子/表单/模型契约缺失 fail-fast，可选能力缺失告警软回退。
+- **资产与修改范围**：动手前检查 `git status`、[backlog](docs/review_backlog.yaml) 与[验收索引](docs/reviews/README.md)，保留用户已有改动。本机后端、因子库、私有策略/模型、研究状态、结果库、实盘账本**不是缓存**——未经授权不写/不覆盖，核验在副本执行。普通修改只检查 diff 与直接调用链，不自动开启全仓审查或优化。
+- **架构与反腐红线**：以 `scripts/check_anticorrupt.py` 为准。强制单向依赖（`btcore` 不 import 用户层；`engine` 不被内核内部 import；`types/constants` 零依赖；`stats` 纯函数；`match/manual` 与 `conditions` 互不 import；`btcore/factors` 不依赖 infra；DuckDB-only；全局无环）。禁止重引入旧因子类层次/内置因子、`Holding.last_adj_factor`、Strategy 行为开关、策略自加载 ONNX。
+- **缺陷与代码风格**：已确认 P0/P1 阻塞，P2/P3 登记不自动修（详见 [review_protocol.md](docs/review_protocol.md)）；计算修复先写独立期望的失败回归再最小改动，禁止靠静音/改阈值/伪造 waive 通过；同一问题两次修复失败即停并报告。Ruff E/F/I/N/W，100 列、双引号、类型标注，代码与注释不用 emoji。
 
-- 日期 `YYYYMMDD` 字符串；面板 `MultiIndex(trade_date, symbol)`。
-- 裸价用于撮合/成本/估值，后复权 `*_hfq = 裸价 × adj_factor` 用于价格因子/排名。
-- T 日信号 T+1 撮合；买入当天锁仓，不能当天条件卖出。首日用前一交易日播种。
-- 策略通过 provider 查询历史；不得绕过锚点直查未来数据。财报由数据层按公告可得日
-  对齐到日频网格；引擎不推断季度、不替后端消除数据自身的前视。
-- 可选能力缺失告警软回退；声明的必需列、因子、表单引用、模型契约缺失应 fail-fast。
-- 加载池整日无 bar 时，公司行为、结算、持仓交易日计数与解锁照常；清空单日订单和
-  持仓条件单，不调用决策钩子。整窗无行情报错。
-
-## 架构依赖与禁止重引入
-
-`scripts/check_anticorrupt.py` 强制检查；边界说明见[架构分层](ARCHITECTURE.md#layers)。
-
-- `types.py` / `constants.py` 不依赖其他业务模块。
-- `match/manual.py`、`match/conditions.py` 互不 import，仅共享 `match/core.py`。
-- `stats.py` 是纯函数，不 import duckdb/sqlite3，不依赖 provider/engine。
-- `btcore/factors/*` 不依赖 engine/match/database/provider。
-- `engine.py` 不被 btcore 内部模块 import；btcore 不 import 用户策略、顶层 factors、adapters。
-- 顶层 factors 仅可依赖 btcore.factors；全局无循环 import。
-- 不恢复 `factors/builtin.py` 或具体因子内置机制；因子定义为纯 YAML，禁止旧
-  Factor/CrossSection/ExprFactor/FunctionFactor/StrategyAdapter/FactorSpecItem/
-  FactorPipeline/equal_weight_percentile/register_factor 类层次或注册模式。
-- 算子 `_OPS` 是固定表；条件单 handler 的进程级注册是另一机制。
-- Strategy ABC 仅声明数据属性和钩子，不加 take_profit_mode/trailing_conservative 等行为开关。
-- 不恢复 Holding.last_adj_factor、启发式公司行为补偿、GuardedProvider 包装器。
-- 模型经 YAML `models` 声明，scope 由特征决定；策略不得自行加载 ONNX。
-  不恢复 MLConfig/MLEvaluator/config['_ml_config']/type: ml_feature/硬编码模型意图。
-
-## 开发与验收
-
-完整流程、分级和门禁语义以 [review_protocol.md](docs/review_protocol.md) 为准。
-
-- P0：已复现的广泛数据损坏或核心计算错误。P1：支持路径上的错误计算、前视、
-  错误成交或契约违背。两者阻塞；低频或旧 backlog 等级不能作为降级理由。
-- P2：支持路径不可达或明确超范围的已证实局限。P3：文档漂移/有依据的维护建议。
-  默认登记、不自动修；用户明确指定的文档、重构等任务按授权范围执行。
-- 审查默认交付证据，不自动修复；修复默认仅处理已确认 P0/P1。未复现推测标待验证，
-  不据此改代码。findings 需 `id/severity/rule/file/line/note`，包含触发、可运行复现、
-  实际值、独立期望及依据、影响对象；复用历史 ID，不因措辞/行号变化重开。
-- 计算修复先写能暴露旧错误的独立回归，再最小改动；资金/撮合/公司行为/统计/时序
-  修改需核验直接不变量与端到端结果。因果修改加未来扰动或截断检查；数值口径变化
-  说明旧结果是否需重跑。不可静音、改阈值/断言、降级或伪造用户 waive 换取通过。
-- 范围完成且无未决 P0/P1 即停止。P2/P3 不延长循环，不要求两轮无新增。
-  同一问题两次修复仍失败，停止自动改动并交付复现、原因及方案。
-- 无新 diff、失败测试、新复现或用户扩大范围，不再重审。full 审查还受 14 天冷却限制；
-  修复验收用 diff。CONVERGED 仅表示登记项无阻塞，不代替覆盖和计算证据。
-
-在项目环境执行，详细命令见[开发指南](docs/development.md)：
+## 验收命令
 
 ```bash
-python scripts/review_gate.py done --full
-ruff check btcore/ tests/ scripts/ research/ strategies/ factors/ adapters/
+uv run python scripts/review_gate.py done --full
+uv run ruff check btcore/ tests/ scripts/ research/ strategies/ factors/ adapters/
 ```
 
-`done --full` 检查未决阻塞，运行反破坏、skill 同步与完整 pytest；Ruff 另跑。
-最终分别报告：范围、阻塞项、非阻塞待办、实际检查 passed/skipped/failed、未验证范围。
-自动检查、独立计算抽样、真实券商对账是三个层次，不能互相替代。
+`done --full` 检查未决阻塞并跑反腐、skill 同步与全量 pytest；Ruff 另跑。最终分别报告范围、阻塞/非阻塞项、实际检查结果及未验证范围（自动检查、独立计算抽样、真实券商对账三层互不替代）。
 
-## 文档与代码风格
+## 文档治理核心理念
 
-- Ruff E/F/I/N/W，100 字符行宽、双引号、类型标注；代码与注释不使用 emoji。
-- 设计写 docs，docstring 最小化。导航、接口参考、执行 skill 各司其职，不复制整套接口表。
-- CLI、算子、YAML、select、config 默认值或 ML meta 契约变化，同批更新对应 docs/skills，
-  跑 `python scripts/check_skill_sync.py`。文档使用符号定位，避免维护易漂移的源码行号/数量。
-- 策略实现前写清信号周期、入场过滤与触发、离场优先级、仓位、边界处理，见
-  [策略五要素](docs/strategy_patterns.md#spec)。空 calc_conditions 不代表无退出：先看 sell/target_value。
+1. **单一事实源**：契约、键表、命令只在一处维护，其余位置用显式锚点链接；代码、`--help` 与机械脚本已表达的，不在文档抄写。
+2. **渐进披露**：本文件仅留全局硬约束与路由（控制 ≤ 70 行）；专题语义放 `docs/`，操作流程放 `.agents/skills/`；禁止把排障流水或专题细节塞进根文档。
+3. **高密度写差异**：只写契约、边界、非显然陷阱与最小示例；用“模块 + 符号”定位源码，禁止行号与易漂移计数。
+4. **活文档与归档分离**：已完成方案、阶段审查与私有研究笔记归档至 `docs/reviews/` 或 `docs/devlog/`，不滞留 `docs/` 顶层。
+5. **同批同步、克制增量**：接口/CLI/默认值变更同批更新文档与 skill 并过 `scripts/check_skill_sync.py`；新增说明优先改写或精简既有段落，拒绝只增不减。
