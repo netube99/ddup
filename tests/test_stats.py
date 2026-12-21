@@ -190,3 +190,12 @@ class TestAttributionAndBenchmark:
     def test_annualized_return_zero_final_value_is_full_loss(self):
         s = _calc([1e6, 0.0])
         assert (s["total_return"], s["annualized_return"]) == (-1.0, -1.0)
+
+    def test_monthly_and_yearly_returns_exact(self):
+        df = make_account_daily([1e6, 1.1e6, 1.21e6, 1.331e6])
+        df["date"] = ["20240131", "20240229", "20250131", "20250228"]
+        s = calculate_statistics(df, make_trades([]))
+        assert s["monthly_returns"] == pytest.approx(
+            {"2024-02": 0.1, "2025-01": 0.1, "2025-02": 0.1}
+        )
+        assert s["yearly_returns"] == pytest.approx({"2025": 1.331 / 1.1 - 1.0})

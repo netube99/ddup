@@ -18,7 +18,7 @@ def _sdiv(num: float, den: float, default: float = 0.0) -> float:
 def _period_returns(dates: pd.DatetimeIndex, vals: np.ndarray, freq: str) -> dict[str, float]:
     if len(vals) < 2:
         return {}
-    pe = pd.Series(vals, index=dates).groupby(dates.dt.to_period(freq)).last()
+    pe = pd.Series(vals).groupby(dates.dt.to_period(freq).to_numpy()).last()
     if len(pe) < 2:
         return {}
     arr = pe.to_numpy()
