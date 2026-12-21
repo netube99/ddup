@@ -1,19 +1,4 @@
-"""策略构造层 — YAML 文件加载 与 程序化构建。
-
-两种等价的策略构造路径：
-
-1. YAML 文件 → load_strategy(path)
-2. Python dict → build_strategy(cls, config, ...)
-
-两者共享同一套校验与构建逻辑：
-  - factor_specs 只引用因子库里的名字（factor: name）；加载时解析为
-    {name, weight, ascending}，并把传递引用闭包挂到实例 FACTOR_NODES
-    （引擎 preload 据此规划数据供给并把因子物化为列）
-  - factor_specs / filter_rules 经 __init__ 传为实例属性（不做类变量 mutation）
-  - conditions 在 YAML 中是顶层键，合并进 config
-    （程序化路径直接写入 config 即可）
-
-买卖/调仓逻辑不在本层——YAML 里的 strategy 键指向用户自己的 Strategy 子类。"""
+"""策略构造层：YAML 文件加载与程序化 build_strategy 构建。"""
 
 import importlib
 import logging
@@ -25,231 +10,110 @@ from btcore.factors.library import load_library, resolve_closure, resolve_spec
 from btcore.filters import resolve_index_universe
 from btcore.ml.spec import SCOPE_HOLDING, SCOPE_PANEL, parse_models
 from btcore.strategy import Strategy
-from btcore.strategy_tools import (
-    _CONDITION_KEYS as _CONDITION_KEYS,
-)
-from btcore.strategy_tools import (
-    validate_conditions as _validate_conditions,
-)
+from btcore.strategy_tools import _CONDITION_KEYS as _CONDITION_KEYS
+from btcore.strategy_tools import validate_conditions as _validate_conditions
 
 logger = logging.getLogger(__name__)
-
 _KNOWN_FILTER_KEYS = {
-    "exclude_st", "exclude_new_stock", "exclude_boards",
-    "exclude_industries", "min_price", "exclude_loss",
-    "index_universe", "factor_universe",
+    "exclude_st", "exclude_new_stock", "exclude_boards", "exclude_industries",
+    "min_price", "exclude_loss", "index_universe", "factor_universe",
 }
+_KNOWN_YAML_KEYS = {
+    "name", "strategy", "config", "factor_library", "factor_specs",
+    "filter_rules", "conditions", "models",
+}
+_UNIVERSE_HOOKS = (
+    ("index_universe", "get_universe",
+     "index_universe 已开启但 backend 未提供 get_index_members，白名单规则不生效"),
+    ("factor_universe", "get_factor_universe",
+     "factor_universe 已配置但 backend 未提供 get_index_members，因子计算域不生效，回退为交易域"),
+)
+
+
+def _chk(cond: bool, msg: str) -> None:
+    if not cond:
+        raise ValueError(msg)
 
 
 def build_strategy(
-    cls: type[Strategy],
-    config: dict,
-    *,
-    factor_specs: list[dict] | None = None,
-    filter_rules: dict | None = None,
-    factor_library: str | dict | None = None,
-    models: dict | None = None,
+    cls: type[Strategy], config: dict, *,
+    factor_specs: list[dict] | None = None, filter_rules: dict | None = None,
+    factor_library: str | dict | None = None, models: dict | None = None,
     strategy_dir: str = "",
 ) -> Strategy:
-    """用 Python dict 构造策略实例（无需 YAML 文件）。
-
-    Args:
-        cls: Strategy 子类。
-        config: 策略配置（initial_capital / max_positions 及策略自定义键）。
-            conditions 直接写入 config 中对应键。
-        factor_specs: [{name, weight?, ascending?}]，名称引用 factor_library 里的因子，
-            或 models 节 panel 模型的物化列名（ml_<模型名>）。不传时用类默认值。
-        filter_rules: {exclude_st?, min_price?, index_universe?, ...}。
-            不传时用类默认值。
-        factor_library: 因子库文件路径或预加载的 dict；缺省用 factors/library.yaml。
-        models: YAML models 节原始 mapping（{模型名: {artifact, role?, ...}}）。
-        strategy_dir: 策略 YAML 所在目录（models artifact 相对路径解析用）。
-
-    Returns:
-        完整的 Strategy 实例（含 FACTOR_SPECS / FACTOR_NODES / MODEL_SPECS /
-        FILTER_RULES）。
-    """
-    # 不污染调用方 dict：models_meta 注入与 conditions 校验改写只落在副本上
+    """用 Python dict 构造策略实例并挂接因子闭包、ML 模型与宇宙钩子。"""
     config = dict(config)
-
-    # conditions 键校验（YAML 路径与程序化路径统一 fail-fast）
     if config.get("conditions"):
         config["conditions"] = _validate_conditions(config["conditions"])
-
-    # 加载因子库：str → load_library；dict → 直接用；None → 默认路径
-    if factor_library is None:
-        library = load_library()
-    elif isinstance(factor_library, dict):
-        library = factor_library
-    else:
-        library = load_library(factor_library)
-
-    # ML 模型：先于 factor_specs 解析——模型特征是闭包的一部分，
-    # panel scope 模型的分数列名（ml_<name>）是 factor_specs 的合法引用
+    lib = (factor_library if isinstance(factor_library, dict)
+           else load_library() if factor_library is None else load_library(factor_library))
     model_specs = parse_models(models, strategy_dir) if models else []
-    panel_columns = {m.column for m in model_specs if m.scope == SCOPE_PANEL}
-    holding_columns = {m.column for m in model_specs if m.scope == SCOPE_HOLDING}
-    all_columns = panel_columns | holding_columns
-
-    # model_exit 规则引用的模型必须已声明（静默读不到列 = 静默不触发，
-    # 属明确声明的依赖缺失，fail-fast）
-    model_by_name = {m.name: m for m in model_specs}
+    holding_cols = {m.column for m in model_specs if m.scope == SCOPE_HOLDING}
+    all_cols = holding_cols | {m.column for m in model_specs if m.scope == SCOPE_PANEL}
+    by_name = {m.name: m for m in model_specs}
     for rule in (config.get("conditions") or {}).get("model_exit") or []:
-        m = model_by_name.get(rule["model"])
-        if m is None:
-            raise ValueError(
-                f"conditions.model_exit 引用了未声明的模型 {rule['model']!r}，"
-                f"models 节中已声明: {sorted(model_by_name)}"
-            )
+        m = by_name.get(rule["model"])
+        _chk(m is not None,
+             f"conditions.model_exit 引用未声明的模型 {rule['model']!r}: 已声明 {sorted(by_name)}")
         if m.post_transform != "none":
-            logger.warning(
-                "conditions.model_exit 引用模型 %s 的 post_transform=%s——"
-                "阈值比较作用于变换后分数，持仓数过小时截面 rank/zscore 退化"
-                "（单持仓 xs_rank 恒为 1.0，每次都会触发），建议 none",
-                m.name, m.post_transform,
-            )
-
-    # 不传（None）时回退类级别默认值（docs/strategy_guide.md §3.1：
-    # 类变量是声明式默认值，YAML/显式传参可覆盖）；显式空 list/dict 仍为覆盖
-    if factor_specs is None:
-        factor_specs = list(getattr(cls, "FACTOR_SPECS", None) or [])
-    if filter_rules is None:
-        filter_rules = dict(getattr(cls, "FILTER_RULES", None) or {})
-
-    specs = _resolve_factor_specs(factor_specs or [], library, all_columns)
-    used_ml = {s["name"] for s in specs if s["name"].startswith("ml_")}
-    if used_ml & holding_columns:
-        raise ValueError(
-            f"factor_specs 引用了 holding scope 模型列 "
-            f"{sorted(used_ml & holding_columns)}——其特征依赖账户状态，"
-            "不在 preload 物化分数列（决策时点注入持仓 bar），不能参与评分"
-        )
-
-    # 模型因子特征并入 specs（materialize_only），进因子闭包统一物化；
-    # 未登记的因子名在此 fail-fast
-    existing = {s["name"] for s in specs}
-    for m in model_specs:
-        for fname in m.features:
-            if fname not in existing:
-                specs.append(
-                    resolve_spec({"factor": fname, "materialize_only": True}, library)
-                )
-                existing.add(fname)
-
-    # 闭包为空但 specs 仍引用 ml_ 模型列（raw-only panel 模型）时挂空
-    # FACTOR_NODES——引擎对 nodes is None 报错，对 {} 按无因子计划处理
-    strategy_nodes = None
-    if specs:
-        closure_names = [s["name"] for s in specs if not s["name"].startswith("ml_")]
-        strategy_nodes = (
-            resolve_closure(closure_names, library) if closure_names else {}
-        )
-
+            logger.warning("conditions.model_exit 引用模型 %s 的 post_transform=%s，建议 none",
+                           m.name, m.post_transform)
+    factor_specs = (list(getattr(cls, "FACTOR_SPECS", None) or [])
+                    if factor_specs is None else factor_specs)
+    filter_rules = (dict(getattr(cls, "FILTER_RULES", None) or {})
+                    if filter_rules is None else filter_rules)
+    specs = _resolve_factor_specs(factor_specs or [], lib, all_cols)
+    bad = {s["name"] for s in specs if s["name"].startswith("ml_")} & holding_cols
+    _chk(not bad, f"factor_specs 引用了 holding scope 模型列 {sorted(bad)}，不能参与评分")
+    seen = {s["name"] for s in specs}
+    for fn in dict.fromkeys(fn for m in model_specs for fn in m.features if fn not in seen):
+        specs.append(resolve_spec({"factor": fn, "materialize_only": True}, lib))
+    closure = [s["name"] for s in specs if not s["name"].startswith("ml_")]
+    nodes = (resolve_closure(closure, lib) if closure else {}) if specs else None
     _check_factor_conflicts(specs, cls)
-
     rules = _validate_filter_rules(filter_rules or {})
-
-    # 模型 raw 特征列并入 REQUIRED_FIELDS（引擎列裁剪据此向 backend 请求）
-    raw_features = sorted({f for m in model_specs for f in m.raw_features})
-
     if model_specs:
         config["models_meta"] = [m.run_summary() for m in model_specs]
-
     strategy = cls(config=config, factor_specs=specs, filter_rules=rules)
-    if strategy_nodes is not None:
-        strategy.FACTOR_NODES = strategy_nodes
+    if nodes is not None:
+        strategy.FACTOR_NODES = nodes
     if model_specs:
         strategy.MODEL_SPECS = model_specs
-        if raw_features:
-            strategy.REQUIRED_FIELDS = sorted(
-                set(strategy.REQUIRED_FIELDS) | set(raw_features)
-            )
-        # ML_EXIT 是意图中性的成交机制（带审计标签的次日开盘卖出），
-        # 策略可经 ConditionBuilder 的 model_exit 规则自行生成该条件单
+        if raw_feats := {f for m in model_specs for f in m.raw_features}:
+            strategy.REQUIRED_FIELDS = sorted(set(strategy.REQUIRED_FIELDS) | raw_feats)
         from btcore.ml import conditions as ml_conditions
         ml_conditions.register()
-    _attach_universe(
-        strategy, rules, "index_universe", "get_universe",
-        "index_universe 已开启但 backend 未提供 get_index_members，"
-        "白名单规则不生效",
-    )
-    _attach_universe(
-        strategy, rules, "factor_universe", "get_factor_universe",
-        "factor_universe 已配置但 backend 未提供 get_index_members，"
-        "因子计算域不生效，回退为交易域",
-    )
-
+    for rule_key, hook_name, warn_text in _UNIVERSE_HOOKS:
+        _attach_universe(strategy, rules, rule_key, hook_name, warn_text)
     return strategy
 
 
 def load_strategy(path: str) -> Strategy:
-    """加载 YAML 策略文件，返回 Strategy 实例。
-
-    本函数是 build_strategy 的 YAML 适配器：解析文件后提取参数并委托给
-    build_strategy，两者构造出的策略实例行为完全等价。
-    """
+    """加载 YAML 策略文件并委托 build_strategy 构造 Strategy 实例。"""
     with open(path, encoding="utf-8") as f:
         doc = yaml.safe_load(f)
-    if not isinstance(doc, dict):
-        raise ValueError(f"策略 YAML 必须是 mapping: {path}")
-
-    cls = _resolve_class(doc.get("strategy"), path)
-    config = dict(doc.get("config") or {})
-
-    # 顶层未知键 WARNING（2026-08 审计：此前完全静默，typo 如 filter_rule 少 s 无人察觉）
-    known = {"name", "strategy", "config", "factor_library", "factor_specs",
-             "filter_rules", "conditions", "models"}
+    _chk(isinstance(doc, dict), f"策略 YAML 必须是 mapping: {path}")
     for key in doc:
-        if key not in known:
-            logger.warning(
-                "YAML 顶层未知键 %r（已忽略）：%s", key, path
-            )
-
-    # factor_library 路径相对策略 YAML 所在目录解析；缺省用 factors/library.yaml
-    lib_path = doc.get("factor_library")
-    if lib_path and not Path(lib_path).is_absolute():
-        lib_path = str(Path(path).parent / lib_path)
-    factor_library: str | None = lib_path if lib_path else None
-
-    factor_specs = doc.get("factor_specs")
-    filter_rules = doc.get("filter_rules")
-
-    # conditions 在 YAML 中是顶层键，合并进 config（键校验在 build_strategy 内统一做）
-    conditions = doc.get("conditions")
-    if conditions:
-        config["conditions"] = conditions
-
-    yaml_dir = str(Path(path).parent)
+        if key not in _KNOWN_YAML_KEYS:
+            logger.warning("YAML 顶层未知键 %r（已忽略）：%s", key, path)
+    parent, lib = Path(path).parent, doc.get("factor_library")
+    lib_path = str(parent / lib) if lib and not Path(lib).is_absolute() else (lib or None)
+    config = dict(doc.get("config") or {})
+    if doc.get("conditions"):
+        config["conditions"] = doc["conditions"]
     return build_strategy(
-        cls,
-        config,
-        factor_specs=factor_specs,
-        filter_rules=filter_rules,
-        factor_library=factor_library,
-        models=doc.get("models"),
-        strategy_dir=yaml_dir,
+        _resolve_class(doc.get("strategy"), path), config,
+        factor_specs=doc.get("factor_specs"), filter_rules=doc.get("filter_rules"),
+        factor_library=lib_path, models=doc.get("models"), strategy_dir=str(parent),
     )
 
 
-def _attach_universe(
-    strategy: Strategy,
-    filter_rules: dict,
-    rule_key: str,
-    hook_name: str,
-    warn_text: str,
-) -> None:
-    """filter_rules[rule_key] 配置且策略未自定义 hook_name 时，生成默认宇宙
-    hook：指数成分区间并集，供引擎 preload 裁剪数据量。
-    逐日精确成分仍由 StockFilter 在 filter() 里按快照取交集。
-    """
+def _attach_universe(strategy: Strategy, filter_rules: dict, rule_key: str,
+                     hook_name: str, warn_text: str) -> None:
     codes = filter_rules.get(rule_key)
-    if not codes:
+    if not codes or getattr(type(strategy), hook_name) is not getattr(Strategy, hook_name):
         return
-    # 策略自定义 hook 时不挂接
-    if getattr(type(strategy), hook_name) is not getattr(Strategy, hook_name):
-        return
-    codes = list(codes)
-    warned = False
+    codes, warned = list(codes), False
 
     def universe_hook(provider, start: str, end: str) -> list[str] | None:
         nonlocal warned
@@ -264,135 +128,69 @@ def _attach_universe(
 
 
 def _resolve_class(spec, path: str) -> type:
-    if not spec or not isinstance(spec, str) or ":" not in spec:
-        raise ValueError(
-            f"策略 YAML 缺少必填键 strategy（格式 module:Class）: {path}"
-        )
-    module_name, class_name = spec.split(":", 1)
+    _chk(bool(spec) and isinstance(spec, str) and ":" in spec,
+         f"策略 YAML 缺少必填键 strategy（格式 module:Class）: {path}")
+    mod_name, cls_name = spec.split(":", 1)
     try:
-        module = importlib.import_module(module_name)
-        cls = getattr(module, class_name)
+        cls = getattr(importlib.import_module(mod_name), cls_name)
     except (ImportError, AttributeError) as exc:
         raise ValueError(f"无法导入策略类 {spec}: {exc}") from exc
-    if not (isinstance(cls, type) and issubclass(cls, Strategy)):
-        raise ValueError(f"{spec} 不是 btcore.strategy.Strategy 的子类")
+    _chk(isinstance(cls, type) and issubclass(cls, Strategy),
+         f"{spec} 不是 btcore.strategy.Strategy 的子类")
     return cls
 
 
-def _resolve_factor_specs(
-    specs: list,
-    library: dict,
-    ml_columns: frozenset | set = frozenset(),
-) -> list[dict]:
-    if not isinstance(specs, list):
-        raise ValueError("factor_specs 必须是 list")
+def _resolve_factor_specs(specs: list, library: dict,
+                          ml_columns: frozenset | set = frozenset()) -> list[dict]:
+    _chk(isinstance(specs, list), "factor_specs 必须是 list")
     resolved = []
     for i, spec in enumerate(specs):
-        if not isinstance(spec, dict):
-            raise ValueError(f"factor_specs[{i}] 必须是 mapping: {spec!r}")
+        _chk(isinstance(spec, dict), f"factor_specs[{i}] 必须是 mapping: {spec!r}")
         try:
             raw = dict(spec)
-            # 程序化路径直接传 name；YAML 路径传 factor。统一转为 factor 键交给 resolve_spec。
             if "name" in raw and "factor" not in raw:
                 raw["factor"] = raw.pop("name")
             name = raw.get("factor", "")
             if isinstance(name, str) and name.startswith("ml_"):
-                # 模型物化列：不走因子库解析，但必须对应 models 节的 panel 模型
-                if name not in ml_columns:
-                    raise ValueError(
-                        f"引用了未声明的模型列 {name!r}——"
-                        "models 节中没有对应的 panel 模型"
-                    )
-                asc = raw.get("ascending", False)
-                if not isinstance(asc, bool):
-                    raise ValueError(
-                        f"factor_specs 条目 ascending 必须是 bool: {asc!r}"
-                    )
-                mo = raw.get("materialize_only", False)
-                if not isinstance(mo, bool):
-                    raise ValueError(
-                        f"factor_specs 条目 materialize_only 必须是 bool: {mo!r}"
-                    )
-                resolved.append({
-                    "name": name,
-                    "weight": float(raw.get("weight", 1.0)),
-                    "ascending": asc,
-                    "materialize_only": mo,
-                })
-                continue
-            resolved.append(resolve_spec(raw, library))
+                _chk(name in ml_columns,
+                     f"引用了未声明的模型列 {name!r}——models 节中没有对应的 panel 模型")
+                for flag in ("ascending", "materialize_only"):
+                    _chk(isinstance(raw.get(flag, False), bool),
+                         f"factor_specs 条目 {flag} 必须是 bool: {raw.get(flag)!r}")
+                resolved.append({"name": name, "weight": float(raw.get("weight", 1.0)),
+                                 "ascending": raw.get("ascending", False),
+                                 "materialize_only": raw.get("materialize_only", False)})
+            else:
+                resolved.append(resolve_spec(raw, library))
         except ValueError as exc:
             raise ValueError(f"factor_specs[{i}]: {exc}") from exc
-    # F-STR-01：评分因子权重和 <= 0 时合成得分退化为全 1.0 均匀分
-    # （索引序任意选股），配置笔误在加载期 fail-fast；全部
-    # materialize_only（无评分因子）不在此跟，保持空 specs 语义
     scoring = [s for s in resolved if not s.get("materialize_only")]
-    if scoring and sum(s["weight"] for s in scoring) <= 0:
-        raise ValueError(
-            "factor_specs 评分因子权重和必须为正，得到: "
-            f"{[(s['name'], s['weight']) for s in scoring]}"
-        )
+    _chk(not scoring or sum(s["weight"] for s in scoring) > 0,
+         f"factor_specs 评分因子权重和必须为正: {[(s['name'], s['weight']) for s in scoring]}")
     return resolved
 
 
 def _validate_filter_rules(rules: dict) -> dict:
-    if not isinstance(rules, dict):
-        raise ValueError("filter_rules 必须是 dict")
+    _chk(isinstance(rules, dict), "filter_rules 必须是 dict")
     for key in rules:
         if key not in _KNOWN_FILTER_KEYS:
             logger.warning("filter_rules 含未知键 %r，StockFilter 将忽略", key)
-    # F-STO-01：宇宙配置声明为 list[str]，字符串等笔误会被 list() 拆成
-    # 字符序列静默退化成全市场（F-RSR-02 同类）——加载期 fail-fast
     for key in ("index_universe", "factor_universe"):
         codes = rules.get(key)
-        if codes is None:
-            continue
-        if (not isinstance(codes, list)
-                or any(not isinstance(c, str) or not c.strip() for c in codes)):
-            raise ValueError(
-                f"filter_rules.{key} 必须是非空字符串列表: {codes!r}"
-            )
+        _chk(codes is None or (isinstance(codes, list)
+                               and all(isinstance(c, str) and c.strip() for c in codes)),
+             f"filter_rules.{key} 必须是非空字符串列表: {codes!r}")
     return dict(rules)
 
 
 def _check_factor_conflicts(specs: list[dict], strategy_cls: type) -> None:
-    """检查 scoring 因子与 exit 条件引用的因子是否存在冲突。
-
-    三项检查：
-    1. 同一因子同时标记为 scoring 和 materialize_only → WARNING
-    2. 策略 CONDITION_FACTORS 与 scoring 因子有交集 → WARNING
-    3. CONDITION_FACTORS 中的因子未在 factor_specs 中登记 → WARNING
-    """
     scoring = {s["name"] for s in specs if not s.get("materialize_only")}
-    mat_only = {s["name"] for s in specs if s.get("materialize_only")}
-
-    both = scoring & mat_only
-    if both:
-        logger.warning(
-            "因子交叉冲突: %s 同时标记为评分因子和仅物化因子，"
-            "可能是配置错误——请检查 factor_specs",
-            sorted(both),
-        )
-
-    cond_factors = getattr(strategy_cls, "CONDITION_FACTORS", None)
-    if cond_factors is None:
-        # 子类覆盖为 None → 等同空集，跳过
+    if both := scoring & {s["name"] for s in specs if s.get("materialize_only")}:
+        logger.warning("因子交叉冲突: %s 同时标记为评分因子和仅物化因子", sorted(both))
+    if (cf := getattr(strategy_cls, "CONDITION_FACTORS", None)) is None:
         return
-    cond_factors = set(cond_factors)
-
-    overlap = scoring & cond_factors
-    if overlap:
-        logger.warning(
-            "entry/exit 因子冲突: %s 同时用于评分和退出条件判断，"
-            "买入可能因同一因子回落而被卖出——请检查 factor_specs 和 CONDITION_FACTORS",
-            sorted(overlap),
-        )
-
-    all_spec_names = {s["name"] for s in specs}
-    unregistered = cond_factors - all_spec_names
-    if unregistered:
-        logger.warning(
-            "CONDITION_FACTORS 引用未登记因子: %s 不在 factor_specs 中，"
-            "引擎不会物化该列——条件单 handler 读取 bar 时将得到 None",
-            sorted(unregistered),
-        )
+    cf = set(cf)
+    if overlap := scoring & cf:
+        logger.warning("entry/exit 因子冲突: %s 同时用于评分和退出条件判断", sorted(overlap))
+    if unreg := cf - {s["name"] for s in specs}:
+        logger.warning("CONDITION_FACTORS 引用未登记因子: %s 不在 factor_specs 中", sorted(unreg))

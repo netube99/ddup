@@ -2,50 +2,16 @@
 
 import math
 
-from btcore.database import init_backtest_db
-
-
-class Inv1Strategy:
-    """Buys 1 stock on day 1, no sells."""
-
-    def __init__(self, config=None):
-        self.config = config or {"slippage_ticks": 0, "max_positions": 10, "top_k": 30}
-
-    def on_start(self, provider, first_date, end_date=None):
-        pass
-
-    def select(self, bars, snapshot, provider):
-        if not bars:
-            return {"buy": [], "sell": []}
-        sym = list(bars.keys())[0]
-        return {"buy": [sym], "sell": []}
-
-    def calc_conditions(self, symbol, entry_price, bar, holding_days):
-        return []
+from tests.test_invariants.conftest import AccumulateBuyStrategy, run_steps
 
 
 def test_inv1_account_identity(make_engine):
-    strategy = Inv1Strategy()
+    strategy = AccumulateBuyStrategy(
+        select_fn=lambda bars, snap: {"buy": [next(iter(bars))], "sell": []})
     engine, calendar = make_engine(strategy, "20240607", max_positions=10)
-    calendar = calendar[:2]
-
-    engine.compute_pending(calendar[0])
-
-    conn = init_backtest_db(":memory:")
-    try:
-        for today in calendar:
-            if today not in engine.bars_by_date:
-                continue
-            engine.step(today, engine.bars_by_date[today], conn)
-    finally:
-        conn.close()
-
+    run_steps(engine, calendar[:2])
     acct = engine.account
-    holdings_value = sum(
-        h.shares * h.last_price for h in acct.holdings.values()
-    )
-    computed = acct.cash + holdings_value
+    computed = acct.cash + sum(h.shares * h.last_price for h in acct.holdings.values())
     assert math.isclose(computed, acct.total_value, rel_tol=1e-6), (
-        f"INV1 FAILED: total_value={acct.total_value}, "
-        f"cash+holdings={computed}, diff={abs(computed - acct.total_value)}"
+        f"INV1 FAILED: total_value={acct.total_value}, cash+holdings={computed}"
     )

@@ -1,52 +1,55 @@
-"""INV 测试共享件：手动步进引擎搭建 fixture + INV2/INV3 共用策略。"""
+"""Shared helpers for invariant tests: manual-step engine fixture and buy-only strategy."""
+from contextlib import closing
 
 import pytest
 
+from btcore.database import init_backtest_db
 from btcore.engine import Engine
 from btcore.provider import DataProvider
 from tests.conftest import MockDataBackend
 
 
 class AccumulateBuyStrategy:
-    """每日买入未持仓标的（至多 max_positions 只），只买不卖。"""
+    """Buys up to max_positions unheld symbols per day; never sells."""
 
-    def __init__(self, config=None):
+    def __init__(self, config=None, select_fn=None):
         self.config = config or {"slippage_ticks": 0, "max_positions": 5, "top_k": 30}
+        self._select_fn = select_fn
 
-    def on_start(self, provider, first_date, end_date=None):
-        pass
+    def on_start(self, provider, first_date, end_date=None): pass
+    def calc_conditions(self, symbol, entry_price, bar, holding_days): return []
 
     def select(self, bars, snapshot, provider):
         if not bars:
             return {"buy": [], "sell": []}
-        current = set(snapshot.holdings.keys())
-        candidates = [s for s in bars if s not in current]
-        return {"buy": candidates[:self.config["max_positions"]], "sell": []}
+        if self._select_fn is not None:
+            return self._select_fn(bars, snapshot)
+        cands = [s for s in bars if s not in snapshot.holdings]
+        return {"buy": cands[:self.config["max_positions"]], "sell": []}
 
-    def calc_conditions(self, symbol, entry_price, bar, holding_days):
-        return []
+
+def run_steps(engine, calendar, on_day=None):
+    """Run compute_pending + engine.step over calendar with an in-memory DB."""
+    engine.compute_pending(calendar[0])
+    with closing(init_backtest_db(":memory:")) as conn:
+        for today in calendar:
+            if today in engine.bars_by_date:
+                engine.step(today, engine.bars_by_date[today], conn)
+                on_day and on_day(today, engine)
 
 
 @pytest.fixture
 def make_engine():
-    """搭建手动步进引擎：预载 bars → 排序 → 日历 → Engine → bars_by_date → on_start。
-
-    返回 (engine, calendar)。调用方在循环前调一次
-    compute_pending(calendar[0])，之后由 step() 结尾接力调用，
-    与 engine.run() 的真实时序一致（select 每日恰好一次）。
-    """
+    """Return (engine, calendar) preloaded and ready for manual step() calls."""
     def _make(strategy, calendar_end, initial_capital=1_000_000, max_positions=10):
-        provider = DataProvider(MockDataBackend())
-        bars_df = provider.get_engine_bars(None, "20240701")
-        bars_df.sort_index(inplace=True)
-        calendar = provider.get_calendar("20240603", calendar_end)
-        engine = Engine(strategy, provider, initial_capital=initial_capital,
-                        db_path=":memory:", max_positions=max_positions)
-        engine.bars_df = bars_df
-        engine.bars_by_date = {
-            d: group.droplevel("trade_date")
-            for d, group in bars_df.groupby(level="trade_date", sort=False)
-        }
-        strategy.on_start(provider, calendar[0])
-        return engine, calendar
+        prov = DataProvider(MockDataBackend())
+        bars_df = prov.get_engine_bars(None, "20240701").sort_index()
+        cal = prov.get_calendar("20240603", calendar_end)
+        eng = Engine(strategy, prov, initial_capital=initial_capital,
+                     db_path=":memory:", max_positions=max_positions)
+        eng.bars_df = bars_df
+        eng.bars_by_date = {d: g.droplevel("trade_date")
+                            for d, g in bars_df.groupby(level="trade_date", sort=False)}
+        strategy.on_start(prov, cal[0])
+        return eng, cal
     return _make

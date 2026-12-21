@@ -1,7 +1,6 @@
-"""引擎加固项测试：max_positions 硬上限、非法价格防护、涨跌停舍入、
-rebalance 零碎股清仓、run 异常状态落库。"""
-
+"""Engine hardening tests: soft limits, invalid prices, rounding, validation, rollback."""
 import logging
+from contextlib import closing
 
 import pandas as pd
 import pytest
@@ -16,671 +15,274 @@ from btcore.provider import DataProvider
 from btcore.slippage import apply_slippage
 from tests.conftest import MockDataBackend, make_bar, make_holding, make_test_account
 
-NAN = float("nan")
+NAN, S1, S2, S3 = float("nan"), "000001.SZ", "000002.SZ", "000003.SZ"
+_FN = (get_limit_prices, calc_trade_costs, apply_slippage)
 
 
-def _holding(symbol="000001.SZ", shares=1000, price=10.0):
-    return make_holding(symbol=symbol, shares=shares, entry_price=price)
-
-
-# ── max_positions 软告警（不再硬截断）──
-
-
-def test_manual_buy_warns_on_max_positions():
-    account = make_test_account(cash=1_000_000.0)
-    bars = {s: make_bar() for s in ("000001.SZ", "000002.SZ", "000003.SZ")}
-    trades = manual_buy(account, bars, list(bars), 2,
-                        get_limit_prices, calc_trade_costs, apply_slippage)
-    assert len(trades) == 3  # max_positions 不再硬截断
-    assert len(account.holdings) == 3
-
-
-def test_manual_buy_no_longer_blocked_by_max_positions():
-    account = make_test_account(cash=1_000_000.0, holdings={"000001.SZ": _holding()})
-    trades = manual_buy(account, {"000002.SZ": make_bar()}, ["000002.SZ"], 2,
-                        get_limit_prices, calc_trade_costs, apply_slippage)
-    assert len(trades) == 1  # max_positions 不阻止新买
-    assert "000002.SZ" in account.holdings
-
-
-# ── 非法价格防护 ──
-
-
-def test_sell_skips_nan_open():
-    holding = _holding()
-    account = make_test_account(cash=0.0, holdings={"000001.SZ": holding})
-    bar = make_bar()
-    bar["open"] = NAN
-    trades = manual_sell(account, {"000001.SZ": bar}, ["000001.SZ"],
-                         get_limit_prices, calc_trade_costs, apply_slippage)
-    assert trades == []
-    assert account.cash == 0.0
-    assert account.holdings["000001.SZ"].shares == 1000
-
-
-def test_buy_skips_nan_open():
-    account = make_test_account(cash=1_000_000.0)
-    bar = make_bar()
-    bar["open"] = NAN
-    trades = manual_buy(account, {"000001.SZ": bar}, ["000001.SZ"], 10,
-                        get_limit_prices, calc_trade_costs, apply_slippage)
-    assert trades == []
-    assert account.cash == 1_000_000.0
-
-
-def test_rebalance_skips_nan_open():
-    account = make_test_account(cash=1_000_000.0, holdings={"000001.SZ": _holding()})
-    bar = make_bar()
-    bar["open"] = NAN
-    trades = rebalance_to_targets(account, {"000001.SZ": bar},
-                                  {"000001.SZ": 0}, 10,
-                                  get_limit_prices, calc_trade_costs,
-                                  apply_slippage)
-    assert trades == []
-    assert account.holdings["000001.SZ"].shares == 1000
-
-
-def test_settle_ignores_nan_close():
-    class _S:
-        config = {}
-
-    engine = Engine(_S(), None, initial_capital=1_000_000, db_path=":memory:")
-    engine.account.holdings["000001.SZ"] = _holding()
-    conn = init_backtest_db(":memory:")
-    try:
-        engine._settle("20240603", {"000001.SZ": {"close": NAN}}, [], [], conn)
-    finally:
-        conn.close()
-    holding = engine.account.holdings["000001.SZ"]
-    assert holding.last_price == 10.0
-    assert engine.account.total_value == engine.account.cash + 1000 * 10.0
-
-
-# ── 涨跌停推算: 交易所四舍五入口径 ──
-
-
-def test_limit_rounding_half_up():
-    # 10.05 × 1.1 = 11.055 → 11.06 (二进制浮点 + 银行家舍入会错给 11.05)
-    # 10.05 × 0.9 = 9.045  → 9.05
-    up, down = get_limit_prices("000001.SZ", {"pre_close": 10.05}, "20240603")
-    assert up == 11.06
-    assert down == 9.05
-
-
-# ── rebalance 显式清仓: 零碎股一并卖出 ──
-
-
-def test_rebalance_full_exit_sells_odd_lot():
-    account = make_test_account(cash=0.0,
-                       holdings={"000001.SZ": _holding(shares=150)})
-    trades = rebalance_to_targets(account, {"000001.SZ": make_bar()},
-                                  {"000001.SZ": 0}, 10,
-                                  get_limit_prices, calc_trade_costs,
-                                  apply_slippage)
-    assert trades[0].shares == 150
-    assert "000001.SZ" not in account.holdings
-
-
-def test_rebalance_partial_reduction_keeps_lot_truncation():
-    # 目标市值 500 (50 股): 减仓按整手截断, 卖 100 股留 50
-    account = make_test_account(cash=0.0,
-                       holdings={"000001.SZ": _holding(shares=150)})
-    trades = rebalance_to_targets(account, {"000001.SZ": make_bar()},
-                                  {"000001.SZ": 500.0}, 10,
-                                  get_limit_prices, calc_trade_costs,
-                                  apply_slippage)
-    assert trades[0].shares == 100
-    assert account.holdings["000001.SZ"].shares == 50
-
-
-# ── run 异常: 状态落 failed ──
-
-
-class _BoomStrategy:
-    def __init__(self, config=None):
-        self.config = config or {}
-
-    def on_start(self, provider, first_date, end_date=None):
-        pass
-
-    def get_universe(self, provider, start, end):
-        return None
-
-    def get_factor_universe(self, provider, start, end):
-        return None
-
-    def select(self, bars, snapshot, provider):
-        raise RuntimeError("boom")
-
-    def calc_conditions(self, symbol, entry_price, bar, holding_days):
-        return []
-
-
-def test_run_marks_failed_on_exception(tmp_path):
-    db = str(tmp_path / "bt.db")
-    provider = DataProvider(MockDataBackend())
-    engine = Engine(_BoomStrategy(), provider, initial_capital=1_000_000,
-                    db_path=db)
-    with pytest.raises(RuntimeError, match="boom"):
-        engine.run("20240603", "20240607")
-
-    conn = connect_result_db(db, read_only=True)
-    try:
-        status = conn.execute("SELECT status FROM runs").fetchone()[0]
-    finally:
-        conn.close()
-    assert status == "failed"
-
-
-# ── select() 协议加固: 名单查重 / 返回类型 / 未知键 / 前视钳制 ──
-
-
-class _DuckStrategy:
-    """最小鸭子策略：select/on_tick 返回可注入结果。"""
-
-    config = {}
-
-    def __init__(self, actions=None, tick_result=None):
+class _Duck:
+    def __init__(self, actions=None, tick=None, config=None, conds=None, start=None, sel=None):
+        self.config, self._tick, self._conds = config or {}, tick, conds or []
         self._actions = actions if actions is not None else {"buy": [], "sell": []}
-        self._tick_result = tick_result
+        self._start, self._sel = start, sel
 
-    def get_universe(self, provider, start, end):
-        return None
-
-    def get_factor_universe(self, provider, start, end):
-        return None
-
-    def on_start(self, provider, first_date, end_date=None):
-        pass
-
-    def on_fills(self, trades, provider):
-        pass
-
-    def on_tick(self, bars, snapshot, provider):
-        return self._tick_result
-
-    def select(self, bars, account_snapshot, provider):
-        return dict(self._actions)
-
-    def calc_conditions(self, symbol, entry_price, bar, holding_days):
-        return []
-
-
-def _make_engine(strategy):
-    provider = DataProvider(MockDataBackend())
-    return Engine(strategy, provider, db_path=":memory:")
+    def get_universe(self, p, s, e): return None
+    def get_factor_universe(self, p, s, e): return None
+    def on_fills(self, trades, p): pass
+    def on_tick(self, bars, snap, p): return self._tick
+    def calc_conditions(self, sym, ep, bar, hd): return self._conds
+    def on_start(self, p, first, end_date=None): self._start and self._start(p)
+    def select(self, b, s, p): return self._sel(b, s, p) if self._sel else dict(self._actions)
 
 
 class _NoBarsBackend(MockDataBackend):
-    """日历有开市日但行情全空：模拟数据未覆盖的请求区间。"""
-
     def query_bars(self, symbols, start, end, columns=None):
         return super().query_bars(symbols, start, end, columns).iloc[0:0]
 
 
-def test_empty_range_fails_fast_not_completed(tmp_path):
-    """整段区间零行情 = 明确失败：不得落 completed（ML 标签/批量脚本会误选）。"""
-    db = str(tmp_path / "empty.duckdb")
-    provider = DataProvider(_NoBarsBackend())
-    engine = Engine(_DuckStrategy(), provider, initial_capital=1_000_000,
-                    db_path=db)
-    with pytest.raises(ValueError, match="无任何行情数据"):
-        engine.run("20240603", "20240607")
-
-    conn = connect_result_db(db, read_only=True)
-    try:
-        assert conn.execute("SELECT status FROM runs").fetchone()[0] == "failed"
-        assert conn.execute("SELECT COUNT(*) FROM account_daily").fetchone()[0] == 0
-    finally:
-        conn.close()
+def _hold(sym=S1, shares=1000): return make_holding(symbol=sym, shares=shares, entry_price=10.0)
+def _eng(strat=None, be=None, db=":memory:", **kw):
+    return Engine(strat or _Duck(), DataProvider(be or MockDataBackend()), db_path=db, **kw)
 
 
-def test_empty_calendar_start_after_end_message():
-    """E2E-04: start>end 报『开始日晚于结束日』而非笼统『日历为空』。"""
-    engine = _make_engine(_DuckStrategy())
-    with pytest.raises(ValueError, match="开始日晚于结束日") as ei:
-        engine.run("20240610", "20240603")
-    assert "20240610" in str(ei.value)
-    assert "20240603" in str(ei.value)
+def _pend(strat, bars=None):
+    eng = _eng(strat)
+    eng.compute_pending("20240603", bars or {S1: make_bar()}, [])
+    return eng
 
 
-def test_empty_calendar_weekend_range_message():
-    """E2E-04: 纯周末区间报可操作信息（含区间，提示无交易日）。"""
-    engine = _make_engine(_DuckStrategy())
-    with pytest.raises(ValueError, match="无交易日") as ei:
-        engine.run("20240608", "20240609")
-    assert "20240608" in str(ei.value)
-    assert "20240609" in str(ei.value)
+def _status(db: str) -> tuple[str, int]:
+    with closing(connect_result_db(db, read_only=True)) as c:
+        return (c.execute("SELECT status FROM runs").fetchone()[0],
+                c.execute("SELECT COUNT(*) FROM account_daily").fetchone()[0])
 
 
-def test_buy_duplicate_symbols_raise():
-    """buy 名单重复 symbol → 决策时点 ValueError（双重扣款 + 持仓覆盖的前置拦截）。"""
-    engine = _make_engine(_DuckStrategy(
-        actions={"buy": ["000001.SZ", "000001.SZ"], "sell": []}
-    ))
-    with pytest.raises(ValueError, match="重复 symbol"):
-        engine.compute_pending("20240603", {"000001.SZ": make_bar()}, [])
+def _match(kind, acc, bars):
+    if kind == "sell":
+        return manual_sell(acc, bars, [S1], *_FN)
+    if kind == "buy":
+        return manual_buy(acc, bars, [S1], 10, *_FN)
+    if kind == "rebalance":
+        return rebalance_to_targets(acc, bars, {S1: 0}, 10, *_FN)
+    if kind == "exit_cond":
+        return conditions.exit_conditions(acc, bars, *_FN)
+    order = {"symbol": S1, "type": "LIMIT_BUY", "price": 9.0, "value": 10000}
+    return conditions.entry_conditions(acc, bars, [order], 10, *_FN)
 
 
-def test_sell_duplicate_symbols_raise():
-    engine = _make_engine(_DuckStrategy(
-        actions={"buy": [], "sell": ["000001.SZ", "000001.SZ"]}
-    ))
-    with pytest.raises(ValueError, match="重复 symbol"):
-        engine.compute_pending("20240603", {"000001.SZ": make_bar()}, [])
+class TestMatchAndRunGuards:
+    def test_manual_buy_warns_on_max_positions(self):
+        acc, bars = make_test_account(cash=1e6), {s: make_bar() for s in (S1, S2, S3)}
+        assert (len(manual_buy(acc, bars, list(bars), 2, *_FN)), len(acc.holdings)) == (3, 3)
+
+    def test_manual_buy_no_longer_blocked_by_max_positions(self):
+        acc = make_test_account(cash=1e6, holdings={S1: _hold()})
+        assert len(manual_buy(acc, {S2: make_bar()}, [S2], 2, *_FN)) == 1 and S2 in acc.holdings
+
+    @pytest.mark.parametrize("kind, cash, held", [
+        ("sell", 0.0, True), ("buy", 1e6, False), ("rebalance", 1e6, True)])
+    def test_skips_nan_open(self, kind, cash, held):
+        acc = make_test_account(cash=cash, holdings={S1: _hold()} if held else {})
+        assert _match(kind, acc, {S1: make_bar(open=NAN)}) == [] and acc.cash == cash
+        assert not held or acc.holdings[S1].shares == 1000
+
+    def test_settle_ignores_nan_close(self):
+        eng = Engine(type("_S", (), {"config": {}})(), None, initial_capital=1e6,
+                     db_path=":memory:")
+        eng.account.holdings[S1] = _hold()
+        with closing(init_backtest_db(":memory:")) as c:
+            eng._settle("20240603", {S1: {"close": NAN}}, [], [], c)
+        assert eng.account.holdings[S1].last_price == 10.0
+        assert eng.account.total_value == eng.account.cash + 10000.0
+
+    def test_limit_rounding_half_up(self):
+        assert get_limit_prices(S1, {"pre_close": 10.05}, "20240603") == (11.06, 9.05)
+
+    @pytest.mark.parametrize("target, traded, rem", [(0, 150, None), (500.0, 100, 50)])
+    def test_rebalance_odd_lot_exit_vs_partial(self, target, traded, rem):
+        acc = make_test_account(cash=0.0, holdings={S1: _hold(shares=150)})
+        trades = rebalance_to_targets(acc, {S1: make_bar()}, {S1: target}, 10, *_FN)
+        assert trades[0].shares == traded
+        assert (S1 not in acc.holdings) if rem is None else (acc.holdings[S1].shares == rem)
+
+    @pytest.mark.parametrize("exc, match", [
+        (RuntimeError("boom"), "boom"), (KeyboardInterrupt(), None)])
+    def test_run_marks_failed_on_exception(self, tmp_path, exc, match):
+        def _boom(*_): raise exc
+        db = str(tmp_path / "bt.db")
+        with pytest.raises(type(exc), match=match):
+            _eng(_Duck(sel=_boom), db=db, initial_capital=1e6).run("20240603", "20240607")
+        assert _status(db)[0] == "failed"
+
+    def test_empty_range_fails_fast_not_completed(self, tmp_path):
+        db = str(tmp_path / "empty.duckdb")
+        with pytest.raises(ValueError, match="无任何行情数据"):
+            _eng(be=_NoBarsBackend(), db=db, initial_capital=1e6).run("20240603", "20240607")
+        assert _status(db) == ("failed", 0)
+
+    @pytest.mark.parametrize("start, end, msg", [
+        ("20240610", "20240603", "开始日晚于结束日"), ("20240608", "20240609", "无交易日")])
+    def test_empty_calendar_messages(self, start, end, msg):
+        with pytest.raises(ValueError, match=msg) as ei:
+            _eng().run(start, end)
+        assert start in str(ei.value) and end in str(ei.value)
 
 
-def test_sell_shares_exceeds_holdings_raises():
-    """INV-04: sell_shares > 当前持仓 → fail-fast，不静默钳制为清仓。"""
-    engine = _make_engine(_DuckStrategy(
-        actions={"buy": [], "sell": ["000001.SZ"],
-                 "sell_shares": {"000001.SZ": 200}}
-    ))
-    engine.account.holdings["000001.SZ"] = make_holding(
-        symbol="000001.SZ", shares=100)
-    with pytest.raises(ValueError, match="超过当前持仓") as ei:
-        engine.compute_pending("20240603", {"000001.SZ": make_bar()}, [])
-    assert "000001.SZ" in str(ei.value)
-    assert "200" in str(ei.value)
-    assert "100" in str(ei.value)
+class TestSelectAndTickValidation:
+    @pytest.mark.parametrize("actions, match", [
+        ({"buy": [S1, S1], "sell": []}, "重复 symbol"),
+        ({"buy": [], "sell": [S1, S1]}, "重复 symbol"),
+        ({"buy": [""], "sell": []}, "空元素"),
+        ({"target_value": {S1: NAN}}, "target_value"),
+        ({"target_value": {S1: -1.0}}, "target_value"),
+        ({"target_value": {S1: "1e5"}}, "target_value"),
+        ({"target_value": {S1: True}}, "target_value"),
+        ({"target_value": {"": 100.0}}, "非空字符串"),
+        ({"target_value": [(S1, 100.0)]}, "必须是"),
+    ])
+    def test_select_invalid_actions_raise(self, actions, match):
+        with pytest.raises(ValueError, match=match):
+            _pend(_Duck(actions=actions))
+
+    def test_sell_shares_exceeds_holdings_raises(self):
+        eng = _eng(_Duck(actions={"buy": [], "sell": [S1], "sell_shares": {S1: 200}}))
+        eng.account.holdings[S1] = _hold(shares=100)
+        with pytest.raises(ValueError, match="超过当前持仓") as ei:
+            eng.compute_pending("20240603", {S1: make_bar()}, [])
+        assert all(tok in str(ei.value) for tok in (S1, "200", "100"))
+
+    def test_sell_shares_equal_to_holdings_passes(self):
+        eng = _eng(_Duck(actions={"buy": [], "sell": [S1], "sell_shares": {S1: 100}}))
+        eng.account.holdings[S1] = _hold(shares=100)
+        eng.compute_pending("20240603", {S1: make_bar()}, [])
+        assert eng.pending_actions["sell_shares"] == {S1: 100}
+
+    def test_select_non_dict_raises(self):
+        with pytest.raises(ValueError, match="必须返回 dict"):
+            _pend(_Duck(sel=lambda *_: None))
+
+    def test_select_unknown_key_warns(self, caplog):
+        with caplog.at_level(logging.WARNING):
+            _pend(_Duck(actions={"buy": [], "sell": [], "buy_condition": [S1]}))
+        assert "未知键" in caplog.text
+
+    @pytest.mark.parametrize("tick, match", [
+        ([], "on_tick"), ({"buy": [S1]}, "只支持返回 buy_conditions")])
+    def test_on_tick_invalid_raises(self, tick, match):
+        with pytest.raises(ValueError, match=match):
+            _pend(_Duck(tick=tick))
+
+    def test_on_tick_buy_conditions_merged(self):
+        order = {"symbol": S2, "type": "LIMIT_BUY", "price": 9.0, "value": 10000}
+        eng = _pend(_Duck(tick={"buy_conditions": [order]}), {S1: make_bar(), S2: make_bar()})
+        assert [c["symbol"] for c in eng.pending_actions["buy_conditions"]] == [S2]
+
+    def test_condition_missing_price_fails_fast(self):
+        eng = _eng(_Duck(conds=[{"type": "STOP_LOSS"}]))
+        eng.account.holdings[S1] = _hold()
+        with pytest.raises(ValueError, match="缺必填键"):
+            eng.compute_pending("20240603", {S1: make_bar()}, [])
 
 
-def test_sell_shares_equal_to_holdings_passes():
-    """全量卖出的合法写法（sell_shares == 持仓）不受 INV-04 校验拦截。"""
-    engine = _make_engine(_DuckStrategy(
-        actions={"buy": [], "sell": ["000001.SZ"],
-                 "sell_shares": {"000001.SZ": 100}}
-    ))
-    engine.account.holdings["000001.SZ"] = make_holding(
-        symbol="000001.SZ", shares=100)
-    engine.compute_pending("20240603", {"000001.SZ": make_bar()}, [])
-    assert engine.pending_actions["sell_shares"] == {"000001.SZ": 100}
+class TestClampConfigAndRollback:
+    def test_provider_clamp_blocks_future(self):
+        prov = DataProvider(MockDataBackend())
+        idx = pd.MultiIndex.from_tuples(
+            [(d, S1) for d in ("20240501", "20240603", "20240604", "20240605")],
+            names=["trade_date", "symbol"])
+        prov.attach_bars(pd.DataFrame({"close": [1.0, 2.0, 3.0, 4.0]}, index=idx))
+        assert {"20240604", "20240605"} <= set(
+            prov.get_historical_bars(None, "20240610", lookback_days=1000)
+            .index.get_level_values(0))
+        prov.set_as_of("20240604")
+        assert set(prov.get_historical_bars(None, "20240610", lookback_days=1000)
+                   .index.get_level_values(0)) == {"20240501", "20240603"}
 
+    def test_compute_pending_clamps_passthrough_queries(self):
+        seen = {}
 
-def test_select_non_dict_raises():
-    class NotDict(_DuckStrategy):
-        def select(self, bars, account_snapshot, provider):
-            return None
-
-    engine = _make_engine(NotDict())
-    with pytest.raises(ValueError, match="必须返回 dict"):
-        engine.compute_pending("20240603", {"000001.SZ": make_bar()}, [])
-
-
-def test_select_unknown_key_warns(caplog):
-    """select 返回未知键（typo 如 buy_condition）→ WARNING 而不是静默失效。"""
-    engine = _make_engine(_DuckStrategy(
-        actions={"buy": [], "sell": [], "buy_condition": ["000001.SZ"]}
-    ))
-    with caplog.at_level(logging.WARNING):
-        engine.compute_pending("20240603", {"000001.SZ": make_bar()}, [])
-    assert "未知键" in caplog.text
-
-
-def test_on_tick_non_dict_raises():
-    engine = _make_engine(_DuckStrategy(tick_result=[]))
-    with pytest.raises(ValueError, match="on_tick"):
-        engine.compute_pending("20240603", {"000001.SZ": make_bar()}, [])
-
-
-def test_condition_missing_price_fails_fast():
-    """条件单缺必填键（STOP_LOSS 无 price）→ 决策时点 ValueError，不拖到次日撮合。"""
-
-    class NoPriceCond(_DuckStrategy):
-        def calc_conditions(self, symbol, entry_price, bar, holding_days):
-            return [{"type": "STOP_LOSS"}]
-
-    engine = _make_engine(NoPriceCond())
-    engine.account.holdings["000001.SZ"] = make_holding(
-        symbol="000001.SZ", shares=1000
-    )
-    with pytest.raises(ValueError, match="缺必填键"):
-        engine.compute_pending("20240603", {"000001.SZ": make_bar()}, [])
-
-
-def test_provider_clamp_blocks_future():
-    """set_as_of 后 provider 查询端被钳制；未钳制时同一查询可读到未来。"""
-    provider = DataProvider(MockDataBackend())
-    idx = pd.MultiIndex.from_tuples(
-        [(d, "000001.SZ") for d in ("20240501", "20240603", "20240604", "20240605")],
-        names=["trade_date", "symbol"],
-    )
-    df = pd.DataFrame({"close": [1.0, 2.0, 3.0, 4.0]}, index=idx)
-    provider.attach_bars(df)
-
-    unclamped = provider.get_historical_bars(None, "20240610", lookback_days=1000)
-    assert {"20240604", "20240605"} <= set(
-        unclamped.index.get_level_values("trade_date")
-    )
-
-    provider.set_as_of("20240604")
-    clamped = provider.get_historical_bars(None, "20240610", lookback_days=1000)
-    dates = set(clamped.index.get_level_values("trade_date"))
-    assert dates == {"20240501", "20240603"}
-
-
-def test_compute_pending_clamps_passthrough_queries():
-    """INV-02: 决策窗口内三个透传方法被钳到 calc_date。"""
-    seen = {}
-
-    class Probe(_DuckStrategy):
-        def select(self, bars, snapshot, provider):
-            seen["div"] = provider.get_dividends_on_date("20240613")
-            seen["cal"] = provider.get_calendar("20240603", "20240701")
-            seen["bars"] = provider.get_engine_bars(None, "20240701")
-            seen["as_of"] = provider.get_as_of()
+        def _probe(b, s, p):
+            seen.update(div=p.get_dividends_on_date("20240613"),
+                        cal=p.get_calendar("20240603", "20240701"),
+                        bars=p.get_engine_bars(None, "20240701"), as_of=p.get_as_of())
             return {"buy": [], "sell": []}
 
-    engine = _make_engine(Probe())
-    engine.compute_pending("20240606",
-                           {"000001.SZ": make_bar(date="20240606")}, [])
-
-    assert seen["div"] == {}  # 未来除权日不可见
-    assert seen["cal"] and max(seen["cal"]) <= "20240606"
-    assert seen["bars"].index.get_level_values("trade_date").max() <= "20240606"
-    assert seen["as_of"] == "20240606"
-    # 决策窗口关闭 → 锚点复位（实盘 signal 操作单需要未钳制的未来视图）
-    assert engine.provider.get_as_of() is None
-
-
-def test_on_start_runs_with_clamped_asof():
-    """run() 在 on_start 前已钳制 provider（前视窗口闭合）。"""
-    seen = {}
-
-    def check(provider):
-        seen["as_of"] = provider.get_as_of()
-
-    strategy = _DuckStrategy()
-    strategy.on_start = lambda provider, first_date, end_date=None: check(provider)
-    engine = _make_engine(strategy)
-    engine.run("20240603", "20240607")
-    assert seen["as_of"] is not None
-    assert seen["as_of"] <= "20240603"
-
-
-def test_run_idempotent_second_run_resets_account():
-    """同一实例二次 run() 从头重置账户，两次结果完全一致。"""
-    strategy = _DuckStrategy(actions={"buy": ["000001.SZ"], "sell": []})
-    engine = _make_engine(strategy)
-    engine.run("20240603", "20240607")
-    assert engine.account.cash < engine.initial_capital  # 发生了买入
-    first = (engine.account.cash, len(engine.account.holdings))
-    engine.run("20240603", "20240607")
-    second = (engine.account.cash, len(engine.account.holdings))
-    assert first == second
-
-
-# ── 配置值校验: slippage_ticks / order_volume_ratio ──
-
-
-def _cfg_engine(config):
-    class S(_DuckStrategy):
-        pass
-
-    S.config = config
-    return Engine(S(), None, db_path=":memory:")
-
-
-def test_slippage_ticks_invalid_raises():
-    """负值/小数/字符串/bool 滑点配置 → 构造期 ValueError（负滑点会静默虚增收益）。"""
-    for bad in (-1, 1.5, "2", True):
-        with pytest.raises(ValueError, match="slippage_ticks"):
-            _cfg_engine({"slippage_ticks": bad})
-
-
-def test_slippage_ticks_valid_accepted():
-    eng = _cfg_engine({"slippage_ticks": 0})
-    assert eng._slippage_ticks == 0
-    eng2 = _cfg_engine({})
-    assert eng2._slippage_ticks == 2
-
-
-def test_order_volume_ratio_invalid_raises():
-    """负/零/字符串/bool/NaN → 构造期 ValueError（字符串会在撮合期裸崩，负值静默跳过全部订单）。"""
-    for bad in (-0.05, 0, "0.05", True, NAN):
-        with pytest.raises(ValueError, match="order_volume_ratio"):
-            _cfg_engine({"order_volume_ratio": bad})
-
-
-def test_order_volume_ratio_valid_accepted():
-    eng = _cfg_engine({"order_volume_ratio": 0.05})
-    assert eng.order_volume_ratio == 0.05
-    eng2 = _cfg_engine({})
-    assert eng2.order_volume_ratio is None
-
-
-# ── target_value 值校验 ──
-
-
-def test_target_value_nan_raises():
-    """NaN 目标市值 → 决策时点 ValueError（此前静默零成交零告警）。"""
-    engine = _make_engine(_DuckStrategy(
-        actions={"target_value": {"000001.SZ": NAN}}))
-    with pytest.raises(ValueError, match="target_value"):
-        engine.compute_pending("20240603", {"000001.SZ": make_bar()}, [])
-
-
-def test_target_value_negative_raises():
-    engine = _make_engine(_DuckStrategy(
-        actions={"target_value": {"000001.SZ": -1.0}}))
-    with pytest.raises(ValueError, match="target_value"):
-        engine.compute_pending("20240603", {"000001.SZ": make_bar()}, [])
-
-
-def test_target_value_non_numeric_raises():
-    engine = _make_engine(_DuckStrategy(
-        actions={"target_value": {"000001.SZ": "1e5"}}))
-    with pytest.raises(ValueError, match="target_value"):
-        engine.compute_pending("20240603", {"000001.SZ": make_bar()}, [])
-
-
-def test_target_value_bool_raises():
-    engine = _make_engine(_DuckStrategy(
-        actions={"target_value": {"000001.SZ": True}}))
-    with pytest.raises(ValueError, match="target_value"):
-        engine.compute_pending("20240603", {"000001.SZ": make_bar()}, [])
-
-
-def test_target_value_empty_key_raises():
-    engine = _make_engine(_DuckStrategy(
-        actions={"target_value": {"": 100.0}}))
-    with pytest.raises(ValueError, match="非空字符串"):
-        engine.compute_pending("20240603", {"000001.SZ": make_bar()}, [])
-
-
-def test_target_value_non_dict_raises():
-    engine = _make_engine(_DuckStrategy(
-        actions={"target_value": [("000001.SZ", 100.0)]}))
-    with pytest.raises(ValueError, match="必须是"):
-        engine.compute_pending("20240603", {"000001.SZ": make_bar()}, [])
-
-
-def test_target_value_valid_and_zero_pass():
-    """合法 target_value（含 0 = 清仓）正常通过并进入 pending。"""
-    engine = _make_engine(_DuckStrategy(
-        actions={"target_value": {"000001.SZ": 0.0, "000002.SZ": 50000}}))
-    engine.compute_pending(
-        "20240603",
-        {"000001.SZ": make_bar(), "000002.SZ": make_bar()}, [])
-    assert engine.pending_actions["target_value"] == {
-        "000001.SZ": 0.0, "000002.SZ": 50000}
-
-
-# ── on_tick 协议: 只支持 buy_conditions ──
-
-
-def test_on_tick_extra_keys_raise():
-    """on_tick 返回 buy 等合法 select 键 → ValueError（此前静默丢弃）。"""
-    engine = _make_engine(_DuckStrategy(tick_result={"buy": ["000001.SZ"]}))
-    with pytest.raises(ValueError, match="只支持返回 buy_conditions"):
-        engine.compute_pending("20240603", {"000001.SZ": make_bar()}, [])
-
-
-def test_on_tick_buy_conditions_merged():
-    """on_tick 返回 buy_conditions 仍正常合并进 pending。"""
-    engine = _make_engine(_DuckStrategy(tick_result={
-        "buy_conditions": [{"symbol": "000002.SZ", "type": "LIMIT_BUY",
-                             "price": 9.0, "value": 10000}]}))
-    engine.compute_pending(
-        "20240603",
-        {"000001.SZ": make_bar(), "000002.SZ": make_bar()}, [])
-    conds = engine.pending_actions["buy_conditions"]
-    assert len(conds) == 1
-    assert conds[0]["symbol"] == "000002.SZ"
-
-
-@pytest.mark.parametrize("bad_symbol", [123, "", "  "])
-def test_buy_conditions_bad_symbol_fails_fast(bad_symbol):
-    """F-ENG-03: buy_conditions.symbol 非字符串/空串在决策时点报错。
-
-    此前仅查键存在性，脏 symbol 混过校验后以“无当日行情”告警
-    静默跳过，与 buy/sell 名单的 fail-fast 不一致。
-    """
-    engine = _make_engine(_DuckStrategy(actions={
-        "buy_conditions": [{"symbol": bad_symbol, "type": "LIMIT_BUY",
-                             "price": 9.0, "value": 10000}]}))
-    with pytest.raises(ValueError, match="symbol 必须是非空字符串"):
-        engine.compute_pending("20240603", {"000001.SZ": make_bar()}, [])
-
-
-def test_factor_plan_rejects_specs_outside_nodes():
-    """V-ENG-01: 绕过 loader 手搓的策略闭包外非 ml 因子名报错。
-
-    FACTOR_NODES={} 是 raw-only 模型的合法值，但非 ml 入口名不在闭包内
-    会被 build_factor_plan 静默裁掉：列永不物化、条件单读到 None 静默
-    不触发，run 完整跑完无报错。
-    """
-
-    class _Handmade:
-        config = {}
-        FACTOR_SPECS = [{"name": "mom20", "weight": 1.0}]
-        FACTOR_NODES = {}
-
-    engine = _make_engine(_Handmade())
-    with pytest.raises(ValueError, match="不在 FACTOR_NODES 闭包内"):
-        engine._build_factor_plan()
-
-
-def test_factor_plan_accepts_raw_only_empty_nodes():
-    """V-ENG-01 回归：raw-only 模型场景的空闭包 {} + 纯 ml_ specs 不误伤。"""
-
-    class _RawOnly:
-        config = {}
-        FACTOR_SPECS = [{"name": "ml_alpha", "weight": 1.0}]
-        FACTOR_NODES = {}
-
-    engine = _make_engine(_RawOnly())
-    plan = engine._build_factor_plan()
-    assert isinstance(plan, dict)  # 空闭包 + 纯 ml_ specs：不报错，返回空计划
-
-
-# ── 无当日行情（停牌/缺数据）跳过告警 ──
-
-
-def test_manual_sell_warns_missing_bar(caplog):
-    account = make_test_account(cash=0.0, holdings={"000001.SZ": _holding()})
-    with caplog.at_level(logging.WARNING):
-        trades = manual_sell(account, {}, ["000001.SZ"],
-                             get_limit_prices, calc_trade_costs, apply_slippage)
-    assert trades == []
-    assert "无当日行情" in caplog.text
-
-
-def test_manual_buy_warns_missing_bar(caplog):
-    account = make_test_account(cash=1_000_000.0)
-    with caplog.at_level(logging.WARNING):
-        trades = manual_buy(account, {}, ["000001.SZ"], 10,
-                            get_limit_prices, calc_trade_costs, apply_slippage)
-    assert trades == []
-    assert "无当日行情" in caplog.text
-
-
-def test_rebalance_warns_missing_bar(caplog):
-    account = make_test_account(cash=0.0, holdings={"000001.SZ": _holding()})
-    with caplog.at_level(logging.WARNING):
-        trades = rebalance_to_targets(account, {}, {"000001.SZ": 0}, 10,
-                                      get_limit_prices, calc_trade_costs,
-                                      apply_slippage)
-    assert trades == []
-    assert "无当日行情" in caplog.text
-
-
-def test_exit_conditions_warns_missing_bar(caplog):
-    holding = _holding()
-    holding.conditions = [{"type": "STOP_LOSS", "price": 9.0}]
-    account = make_test_account(cash=0.0, holdings={"000001.SZ": holding})
-    with caplog.at_level(logging.WARNING):
-        trades = conditions.exit_conditions(
-            account, {}, get_limit_prices, calc_trade_costs, apply_slippage)
-    assert trades == []
-    assert "无当日行情" in caplog.text
-
-
-def test_entry_conditions_warns_missing_bar(caplog):
-    account = make_test_account(cash=1_000_000.0)
-    order = {"symbol": "000001.SZ", "type": "LIMIT_BUY", "price": 9.0,
-             "value": 10000}
-    with caplog.at_level(logging.WARNING):
-        trades = conditions.entry_conditions(
-            account, {}, [order], 10,
-            get_limit_prices, calc_trade_costs, apply_slippage)
-    assert trades == []
-    assert "无当日行情" in caplog.text
-
-
-# ── select() 名单: 空字符串 symbol ──
-
-
-def test_select_empty_symbol_raises():
-    engine = _make_engine(_DuckStrategy(actions={"buy": [""], "sell": []}))
-    with pytest.raises(ValueError, match="空元素"):
-        engine.compute_pending("20240603", {"000001.SZ": make_bar()}, [])
-
-
-# ── step 状态回滚完整性 ──
-
-
-def test_restore_state_rolls_back_full_account():
-    """异常回滚完整：现金/持仓/净值/盈亏/pending/as_of 全部还原。"""
-    engine = _make_engine(_DuckStrategy())
-    engine.pending_actions = {"buy": ["000001.SZ"], "sell": []}
-    engine._save_state()
-    engine.account.cash = 0.0
-    engine.account.total_value = 1.0
-    engine.account.daily_pnl = 2.0
-    engine.account.cumulative_pnl = 3.0
-    engine.account.holdings["000001.SZ"] = _holding()
-    engine.pending_actions = {"buy": [], "sell": []}
-    engine.provider.set_as_of("20991231")
-    engine._restore_state()
-    assert engine.account.cash == engine.initial_capital
-    assert engine.account.total_value == engine.initial_capital
-    assert engine.account.daily_pnl == 0.0
-    assert engine.account.cumulative_pnl == 0.0
-    assert engine.account.holdings == {}
-    assert engine.pending_actions == {"buy": ["000001.SZ"], "sell": []}
-    assert engine.provider.get_as_of() is None
-
-
-# ── run 异常: KeyboardInterrupt 也标记 failed ──
-
-
-class _KillStrategy(_BoomStrategy):
-    def select(self, bars, snapshot, provider):
-        raise KeyboardInterrupt
-
-
-def test_run_marks_failed_on_keyboard_interrupt(tmp_path):
-    db = str(tmp_path / "ki.db")
-    provider = DataProvider(MockDataBackend())
-    engine = Engine(_KillStrategy(), provider, initial_capital=1_000_000,
-                    db_path=db)
-    with pytest.raises(KeyboardInterrupt):
-        engine.run("20240603", "20240607")
-
-    conn = connect_result_db(db, read_only=True)
-    try:
-        status = conn.execute("SELECT status FROM runs").fetchone()[0]
-    finally:
-        conn.close()
-    assert status == "failed"
+        eng = _eng(_Duck(sel=_probe))
+        eng.compute_pending("20240606", {S1: make_bar(date="20240606")}, [])
+        assert seen["div"] == {} and seen["cal"] and max(seen["cal"]) <= "20240606"
+        assert seen["bars"].index.get_level_values("trade_date").max() <= "20240606"
+        assert seen["as_of"] == "20240606" and eng.provider.get_as_of() is None
+
+    def test_on_start_runs_with_clamped_asof(self):
+        seen = {}
+        _eng(_Duck(start=lambda p: seen.setdefault("as_of", p.get_as_of()))).run(
+            "20240603", "20240607")
+        assert seen["as_of"] is not None and seen["as_of"] <= "20240603"
+
+    def test_run_idempotent_second_run_resets_account(self):
+        eng = _eng(_Duck(actions={"buy": [S1], "sell": []}))
+        eng.run("20240603", "20240607")
+        first = (eng.account.cash, len(eng.account.holdings))
+        assert first[0] < eng.initial_capital
+        eng.run("20240603", "20240607")
+        assert first == (eng.account.cash, len(eng.account.holdings))
+
+    @pytest.mark.parametrize("key, bads", [
+        ("slippage_ticks", (-1, 1.5, "2", True)),
+        ("order_volume_ratio", (-0.05, 0, "0.05", True, NAN))])
+    def test_config_numeric_invalid_raises(self, key, bads):
+        for bad in bads:
+            with pytest.raises(ValueError, match=key):
+                Engine(_Duck(config={key: bad}), None, db_path=":memory:")
+
+    @pytest.mark.parametrize("key, val, attr, default", [
+        ("slippage_ticks", 0, "_slippage_ticks", 2),
+        ("order_volume_ratio", 0.05, "order_volume_ratio", None)])
+    def test_config_numeric_valid_accepted(self, key, val, attr, default):
+        assert getattr(Engine(_Duck(config={key: val}), None, db_path=":memory:"), attr) == val
+        assert getattr(Engine(_Duck(config={}), None, db_path=":memory:"), attr) == default
+
+    def test_target_value_valid_and_zero_pass(self):
+        eng = _pend(_Duck(actions={"target_value": {S1: 0.0, S2: 50000}}),
+                    {S1: make_bar(), S2: make_bar()})
+        assert eng.pending_actions["target_value"] == {S1: 0.0, S2: 50000}
+
+    @pytest.mark.parametrize("bad_sym", [123, "", "  "])
+    def test_buy_conditions_bad_symbol_fails_fast(self, bad_sym):
+        order = {"symbol": bad_sym, "type": "LIMIT_BUY", "price": 9.0, "value": 10000}
+        with pytest.raises(ValueError, match="symbol 必须是非空字符串"):
+            _pend(_Duck(actions={"buy_conditions": [order]}))
+
+    @pytest.mark.parametrize("name, raises", [("mom20", True), ("ml_alpha", False)])
+    def test_factor_plan_closure_check(self, name, raises):
+        s = type("_S", (), {"config": {}, "FACTOR_NODES": {},
+                            "FACTOR_SPECS": [{"name": name, "weight": 1.0}]})()
+        if raises:
+            with pytest.raises(ValueError, match="不在 FACTOR_NODES 闭包内"):
+                _eng(s)._build_factor_plan()
+        else:
+            assert isinstance(_eng(s)._build_factor_plan(), dict)
+
+    @pytest.mark.parametrize("kind", ["sell", "buy", "rebalance", "exit_cond", "entry_cond"])
+    def test_missing_bar_warns(self, kind, caplog):
+        h = _hold()
+        if kind == "exit_cond":
+            h.conditions = [{"type": "STOP_LOSS", "price": 9.0}]
+        acc = make_test_account(
+            cash=1e6 if kind in ("buy", "entry_cond") else 0.0,
+            holdings={S1: h} if kind in ("sell", "rebalance", "exit_cond") else {})
+        with caplog.at_level(logging.WARNING):
+            assert _match(kind, acc, {}) == []
+        assert "无当日行情" in caplog.text
+
+    def test_restore_state_rolls_back_full_account(self):
+        eng = _eng()
+        eng.pending_actions = {"buy": [S1], "sell": []}
+        eng._save_state()
+        eng.account.__dict__.update(cash=0.0, total_value=1.0, daily_pnl=2.0, cumulative_pnl=3.0)
+        eng.account.holdings[S1], eng.pending_actions = _hold(), {"buy": [], "sell": []}
+        eng.provider.set_as_of("20991231")
+        eng._restore_state()
+        assert (eng.account.cash, eng.account.total_value) == (eng.initial_capital,) * 2
+        assert (eng.account.daily_pnl, eng.account.cumulative_pnl) == (0.0, 0.0)
+        assert eng.account.holdings == {} and eng.pending_actions == {"buy": [S1], "sell": []}
+        assert eng.provider.get_as_of() is None

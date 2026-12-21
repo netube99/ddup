@@ -1,11 +1,4 @@
-"""TDD 审查回归 — DuckDB 迁移（行情后端与数据加载，F-MKT）。
-
-覆盖本轮 P0/P1 修复：
-
-- F-MKT-02 ``dump_brinson_data`` 行情/结果库连接必须旧格式 fail-fast
-  （DuckDB 的 sqlite_scanner 会静默打开旧 SQLite 文件）。
-- F-MKT-03 ``dump_fixtures`` 行情库连接同样 fail-fast。
-"""
+"""TDD 审查回归 — DuckDB 迁移（行情后端与数据加载，F-MKT）。"""
 
 import sqlite3
 import sys
@@ -13,189 +6,97 @@ import sys
 import duckdb
 import pytest
 
+from btcore.generic_sql import GenericSQLBackend, connect_market_db
 
-def _make_sqlite(path, ddl: str) -> str:
-    conn = sqlite3.connect(str(path))
-    conn.execute(ddl)
-    conn.commit()
-    conn.close()
+
+def _sqlite(path, ddl: str) -> str:
+    with sqlite3.connect(str(path)) as c:
+        c.execute(ddl)
     return str(path)
 
 
-# ═══════════════════════════════════════════
-# F-MKT-05/06/08/09: 连接分类 / 大小写 / 重复键诊断
-# ═══════════════════════════════════════════
+def _form(q: str, cal: str, div: str, **extra) -> dict:
+    cols = ("open", "high", "low", "close", "vol", "adj_factor", "pre_close", "up_limit",
+            "down_limit")
+    return {"symbol": "ts_code", "date": "trade_date", **{c: f"{q}.open" for c in cols},
+            "calendar_date": f"{cal}.cal_date", "dividend_ex_date": f"{div}.ex_date",
+            "dividend_stk_div": f"{div}.stk_div", "dividend_cash_div": f"{div}.cash_div", **extra}
+
+
+def _brinson_provider(path) -> str:
+    with duckdb.connect(str(path)) as c:
+        c.execute(
+            "CREATE TABLE index_member_all (ts_code VARCHAR, l1_name VARCHAR, l1_code VARCHAR);"
+            "CREATE TABLE sw_daily (trade_date VARCHAR, ts_code VARCHAR, name VARCHAR,"
+            " pct_change DOUBLE);"
+            "CREATE TABLE index_weight (index_code VARCHAR, con_code VARCHAR,"
+            " trade_date VARCHAR, weight DOUBLE);"
+            "INSERT INTO index_member_all VALUES ('600036.SH','银行','801780.SI');"
+            "INSERT INTO sw_daily VALUES ('20240603','801780.SI','银行',1.0);"
+            "INSERT INTO index_weight VALUES ('000300.SH','600036.SH','20240603',30.0)")
+    return str(path)
 
 
 def test_connect_market_db_corrupt_file_fails_fast(tmp_path, monkeypatch):
-    """损坏的 DuckDB 文件立即报错，不按写锁冲突重试（F-MKT-05）。"""
-    from btcore.generic_sql import connect_market_db
-
-    path = tmp_path / "broken.duckdb"
-    path.write_bytes(b"\x00" * 8 + b"DUCK" + b"@" + b"\x00" * 16)
+    (path := tmp_path / "broken.duckdb").write_bytes(b"\x00" * 8 + b"DUCK@" + b"\x00" * 16)
     sleeps = []
     monkeypatch.setattr("btcore.generic_sql.time.sleep", sleeps.append)
     with pytest.raises(RuntimeError, match="无法只读打开行情库"):
         connect_market_db(str(path))
-    assert sleeps == []  # 未重试
+    assert sleeps == []
 
 
-def test_schema_check_is_case_insensitive(tmp_path):
-    """物理 MixedCase 表/列与小写表单可对接（DuckDB 标识符大小写不敏感）。"""
-    from btcore.generic_sql import GenericSQLBackend
-
-    path = tmp_path / "mixed.duckdb"
-    con = duckdb.connect(str(path))
-    con.execute(
-        'CREATE TABLE "Quotes" ("TS_CODE" VARCHAR, "TRADE_DATE" VARCHAR,'
-        ' "OPEN" DOUBLE)'
-    )
-    con.execute('CREATE TABLE "Cal" ("CAL_DATE" VARCHAR)')
-    con.execute('CREATE TABLE "Div" ("TS_CODE" VARCHAR, "EX_DATE" VARCHAR,'
-                ' "STK_DIV" DOUBLE, "CASH_DIV" DOUBLE)')
-    con.execute("INSERT INTO \"Quotes\" VALUES ('000001.SZ','20240102',10.0)")
-    con.close()
-    form = {
-        "symbol": "ts_code", "date": "trade_date",
-        "open": "Quotes.open", "high": "Quotes.open", "low": "Quotes.open",
-        "close": "Quotes.open", "vol": "Quotes.open",
-        "adj_factor": "Quotes.open", "pre_close": "Quotes.open",
-        "up_limit": "Quotes.open", "down_limit": "Quotes.open",
-        "calendar_date": "Cal.cal_date",
-        "dividend_ex_date": "Div.ex_date", "dividend_stk_div": "Div.stk_div",
-        "dividend_cash_div": "Div.cash_div",
-    }
-    b = GenericSQLBackend(form, str(path))
-    try:
+def test_schema_case_insensitive_and_null_key_diag(tmp_path):
+    p1 = str(tmp_path / "mixed.duckdb")
+    with duckdb.connect(p1) as c:
+        c.execute('CREATE TABLE "Quotes" ("TS_CODE" VARCHAR,"TRADE_DATE" VARCHAR,"OPEN" DOUBLE);'
+                  'CREATE TABLE "Cal" ("CAL_DATE" VARCHAR);'
+                  'CREATE TABLE "Div" ("TS_CODE" VARCHAR,"EX_DATE" VARCHAR,'
+                  '"STK_DIV" DOUBLE,"CASH_DIV" DOUBLE);'
+                  "INSERT INTO \"Quotes\" VALUES ('000001.SZ','20240102',10.0)")
+    with GenericSQLBackend(_form("Quotes", "Cal", "Div"), p1) as b:
         df = b.query_bars(None, "20240101", "20240105")
         assert len(df) == 1 and df.iloc[0]["open"] == 10.0
-    finally:
-        b.close()
+
+    p2 = str(tmp_path / "nullkey.duckdb")
+    with duckdb.connect(p2) as c:
+        c.execute("CREATE TABLE quotes (ts_code VARCHAR,trade_date VARCHAR,open DOUBLE);"
+                  "CREATE TABLE aux (ts_code VARCHAR,trade_date VARCHAR,score DOUBLE);"
+                  "CREATE TABLE cal (cal_date VARCHAR);"
+                  "CREATE TABLE div (ts_code VARCHAR,ex_date VARCHAR,"
+                  "stk_div DOUBLE,cash_div DOUBLE);"
+                  "INSERT INTO quotes VALUES (NULL,'20240102',1.0);"
+                  "INSERT INTO aux VALUES (NULL,'20240102',9.0)")
+    with GenericSQLBackend(_form("quotes", "cal", "div", extra_fields={"score": "aux.score"}),
+                           p2) as b, pytest.raises(ValueError, match="NULL"):
+        b.query_bars(None, "20240101", "20240105", columns=["open", "score"])
 
 
-def test_null_key_duplicates_get_actionable_message(tmp_path):
-    """NULL 键在 FULL OUTER JOIN 中不匹配产生的重复行，报错应指向 NULL 键。"""
-    from btcore.generic_sql import GenericSQLBackend
+def test_dump_brinson_and_fixtures_sqlite_and_ok(tmp_path, monkeypatch):
+    import scripts.dump_brinson_data as bmod
 
-    path = tmp_path / "nullkey.duckdb"
-    con = duckdb.connect(str(path))
-    con.execute(
-        'CREATE TABLE "quotes" ("ts_code" VARCHAR, "trade_date" VARCHAR,'
-        ' "open" DOUBLE)'
-    )
-    con.execute(
-        'CREATE TABLE "aux" ("ts_code" VARCHAR, "trade_date" VARCHAR,'
-        ' "score" DOUBLE)'
-    )
-    con.execute('CREATE TABLE "cal" ("cal_date" VARCHAR)')
-    con.execute(
-        'CREATE TABLE "div" ("ts_code" VARCHAR, "ex_date" VARCHAR,'
-        ' "stk_div" DOUBLE, "cash_div" DOUBLE)'
-    )
-    # 两张面板表各有一行 NULL 键（同日期）→ USING 不匹配 → 输出两行
-    con.execute('INSERT INTO "quotes" VALUES (NULL, \'20240102\', 1.0)')
-    con.execute('INSERT INTO "aux" VALUES (NULL, \'20240102\', 9.0)')
-    con.close()
-    form = {
-        "symbol": "ts_code", "date": "trade_date",
-        "open": "quotes.open", "high": "quotes.open", "low": "quotes.open",
-        "close": "quotes.open", "vol": "quotes.open",
-        "adj_factor": "quotes.open", "pre_close": "quotes.open",
-        "up_limit": "quotes.open", "down_limit": "quotes.open",
-        "calendar_date": "cal.cal_date",
-        "dividend_ex_date": "div.ex_date", "dividend_stk_div": "div.stk_div",
-        "dividend_cash_div": "div.cash_div",
-        "extra_fields": {"score": "aux.score"},
-    }
-    b = GenericSQLBackend(form, str(path))
-    try:
-        with pytest.raises(ValueError, match="NULL"):
-            b.query_bars(None, "20240101", "20240105", columns=["open", "score"])
-    finally:
-        b.close()
-
-
-# ═══════════════════════════════════════════
-# F-MKT-02: dump_brinson_data 旧格式拒绝
-# ═══════════════════════════════════════════
-
-
-def test_dump_brinson_rejects_sqlite_provider(tmp_path, monkeypatch):
-    import scripts.dump_brinson_data as mod
-
-    provider = _make_sqlite(tmp_path / "market.db", "CREATE TABLE t (a INTEGER)")
-    monkeypatch.setattr(
-        sys, "argv",
-        ["dump_brinson_data.py", provider, "--out", str(tmp_path / "out")],
-    )
-    with pytest.raises(ValueError, match="不是 DuckDB 格式"):
-        mod.main()
-
-
-def _make_brinson_provider(path) -> str:
-    conn = duckdb.connect(str(path))
-    conn.execute(
-        "CREATE TABLE index_member_all (ts_code VARCHAR, l1_name VARCHAR, l1_code VARCHAR)"
-    )
-    conn.execute(
-        "CREATE TABLE sw_daily (trade_date VARCHAR, ts_code VARCHAR, name VARCHAR,"
-        " pct_change DOUBLE)"
-    )
-    conn.execute(
-        "CREATE TABLE index_weight (index_code VARCHAR, con_code VARCHAR,"
-        " trade_date VARCHAR, weight DOUBLE)"
-    )
-    conn.execute("INSERT INTO index_member_all VALUES ('600036.SH','银行','801780.SI')")
-    conn.execute("INSERT INTO sw_daily VALUES ('20240603','801780.SI','银行',1.0)")
-    conn.execute(
-        "INSERT INTO index_weight VALUES ('000300.SH','600036.SH','20240603',30.0)"
-    )
-    conn.close()
-    return str(path)
-
-
-def test_dump_brinson_rejects_sqlite_result_db(tmp_path, monkeypatch):
-    import scripts.dump_brinson_data as mod
-
-    provider = _make_brinson_provider(tmp_path / "market.duckdb")
-    result = _make_sqlite(tmp_path / "result.db", "CREATE TABLE trade_log (id INTEGER)")
-    monkeypatch.setattr(
-        sys, "argv",
-        ["dump_brinson_data.py", provider, "--out", str(tmp_path / "out"),
-         "--start", "20240101", "--end", "20241231", "--result-db", result],
-    )
-    with pytest.raises(ValueError, match="不是 DuckDB 格式"):
-        mod.main()
-
-
-def test_dump_brinson_valid_duckdb_provider_exports_parquets(tmp_path, monkeypatch):
-    """正向回归：换成 btcore 连接助手后正常 DuckDB 路径不受影响。"""
-    import scripts.dump_brinson_data as mod
-
-    provider = _make_brinson_provider(tmp_path / "market.duckdb")
     out = tmp_path / "out"
-    monkeypatch.setattr(
-        sys, "argv",
-        ["dump_brinson_data.py", provider, "--out", str(out),
-         "--start", "20240601", "--end", "20240630"],
-    )
-    mod.main()
-    assert (out / "industry_map.parquet").exists()
-    assert (out / "sw_returns.parquet").exists()
-    assert (out / "benchmark_weights.parquet").exists()
-
-
-# ═══════════════════════════════════════════
-# F-MKT-03: dump_fixtures 旧格式拒绝
-# ═══════════════════════════════════════════
-
-
-def test_dump_fixtures_rejects_sqlite_market(tmp_path, monkeypatch):
-    monkeypatch.setattr(sys, "argv", ["dump_fixtures.py"])
-    import scripts.dump_fixtures as mod
-
-    sqlite_market = _make_sqlite(tmp_path / "market.db", "CREATE TABLE t (a INTEGER)")
-    monkeypatch.setattr(mod, "DB_PATH", sqlite_market)
-    monkeypatch.setattr(mod, "FIXTURES_DIR", str(tmp_path / "fixtures"))
+    sq_m = _sqlite(tmp_path / "m.db", "CREATE TABLE t (a INT)")
+    monkeypatch.setattr(sys, "argv", ["dump_brinson_data.py", sq_m, "--out", str(out)])
     with pytest.raises(ValueError, match="不是 DuckDB 格式"):
-        mod.main()
+        bmod.main()
+    ok_m = _brinson_provider(tmp_path / "m.duckdb")
+    sq_r = _sqlite(tmp_path / "r.db", "CREATE TABLE trade_log (id INT)")
+    monkeypatch.setattr(sys, "argv", ["dump_brinson_data.py", ok_m, "--out", str(out),
+                                      "--start", "20240101", "--end", "20241231",
+                                      "--result-db", sq_r])
+    with pytest.raises(ValueError, match="不是 DuckDB 格式"):
+        bmod.main()
+    monkeypatch.setattr(sys, "argv", ["dump_brinson_data.py", ok_m, "--out", str(out),
+                                      "--start", "20240601", "--end", "20240630"])
+    bmod.main()
+    assert all((out / f).exists() for f in (
+        "industry_map.parquet", "sw_returns.parquet", "benchmark_weights.parquet"))
+
+    monkeypatch.setattr(sys, "argv", ["dump_fixtures.py"])
+    import scripts.dump_fixtures as fmod
+
+    monkeypatch.setattr(fmod, "DB_PATH", sq_m)
+    monkeypatch.setattr(fmod, "FIXTURES_DIR", str(tmp_path / "fixtures"))
+    with pytest.raises(ValueError, match="不是 DuckDB 格式"):
+        fmod.main()

@@ -1,226 +1,31 @@
-"""实盘 V2 应用门面 — 组合账户/计划/会话三层，供 CLI 与离线演练消费。
+"""实盘 V2 应用门面 — 组合账户、计划与会话层供 CLI/演练消费。"""
 
-职责边界（docs/live_redesign.md §2）：
-- 本模块不做领域决策：账户事实在 live_account，计划/执行在 live_plan，
-  策略会话在 live_strategy。这里只做编排（对账单导入、状态汇总、
-  人类可读渲染），保持 CLI 薄壳可测。
-- 旧 V1 账本（ledger_fills 回放重写 runs/trade_log 派生表）已停用：
-  V2 账本 schema_version=2，旧库只读识别后明确拒绝，不写坏旧文件。
-
-对账单导入顺序（每日闭环）：先入账成交/现金流/股数调整（事实），
-再导入券商快照——投影已包含当日事实，差异即"账本未解释的差额"：
-clean 自动确认；有差异存候选，由用户分类（record_cash_flow）后
-reconcile 或显式接管（takeover），未确认前不偷换正式状态。
-"""
-
+import csv
 import json
 from pathlib import Path
 
-from research.live_account import (  # noqa: F401  (公共门面再导出)
-    POLICY_EXIT_ONLY,
-    POLICY_MANAGED,
+from research.live_account import (  # noqa: F401
+    CASH_FLOW_CATEGORIES as _CASH_CATEGORIES,
+)
+from research.live_account import (
     POLICY_OBSERVE,
     AccountLedger,
     AccountValidationError,
-    LiveAccountError,
     require_finite,
     require_whole_int,
 )
-from research.live_plan import (  # noqa: F401
-    ManualExecutor,
-    PlanStore,
-    SimulatedExecutor,
+from research.live_account import (
+    SHARE_ADJ_CATEGORIES as _SHARE_CATEGORIES,
 )
+from research.live_plan import ManualExecutor, PlanStore, SimulatedExecutor  # noqa: F401
 from research.live_strategy import StrategySession  # noqa: F401
 
-_CASH_CATEGORIES = frozenset({
-    "deposit", "withdrawal", "fee", "dividend", "tax", "explicit_adjustment",
-})
-_SHARE_CATEGORIES = frozenset({"corporate_action", "manual"})
-
-
-def _finite(value, field: str) -> float:
-    return require_finite(value, field)
-
-
-def import_statement(ledger: AccountLedger, statement: dict, *,
-                     source: str = "broker") -> dict:
-    """对账单一站式导入：现金流/股数调整/成交 → 快照，返回各步结果。
-
-    statement（YAML/JSON 解析后的 dict）：
-      date: YYYYMMDD（快照 as_of；非交易日请先归一）
-      cash: 数值（余额=可用，冻结 0）或 cash_balance/cash_available
-      holdings: [{symbol, shares, available?}]（必填，空仓传 []）
-      fills: [{date?, symbol, side, quantity, price, trade_id?,
-               fee_commission?, fee_tax?, fee_transfer?, fee_other?, note?}]
-      cash_flows: [{date?, category, amount, symbol?, note?}]
-      share_adjustments: [{date?, symbol, delta_shares, category, reason}]
-      import_id: 缺省用 "{source}:{date}"（同身份同内容幂等）
-    """
-    if not isinstance(statement, dict):
-        raise AccountValidationError(
-            f"statement 必须是映射: {type(statement).__name__}")
-    date = str(statement.get("date") or "")
-    if len(date) != 8 or not date.isdigit():
-        raise AccountValidationError(
-            f"statement.date 需为 YYYYMMDD: {date!r}")
-    import_id = str(statement.get("import_id") or f"{source}:{date}")
-
-    flows_in = statement.get("cash_flows") or []
-    adj_in = statement.get("share_adjustments") or []
-    fills_in = statement.get("fills") or []
-    for label, items in (("cash_flows", flows_in),
-                         ("share_adjustments", adj_in),
-                         ("fills", fills_in)):
-        if not isinstance(items, list):
-            raise AccountValidationError(f"statement.{label} 必须是列表")
-
-    cash_balance = statement.get("cash_balance")
-
-    def _record_facts():
-        """成交/现金流/股数调整依次入账；返回各步结果。"""
-        flow_results = []
-        for i, row in enumerate(flows_in, start=1):
-            category = str(row.get("category") or "")
-            if category not in _CASH_CATEGORIES:
-                raise AccountValidationError(
-                    f"cash_flows 第 {i} 行 category 非法 {category!r}"
-                    f"（允许 {sorted(_CASH_CATEGORIES)}）")
-            flow = ledger.record_cash_flow(
-                date=str(row.get("date") or date), category=category,
-                amount=_finite(row.get("amount"),
-                               f"cash_flows 第 {i} 行 amount"),
-                symbol=str(row.get("symbol") or ""), source=source,
-                event_id=str(row.get("event_id") or f"{import_id}:cf{i}"),
-                note=str(row.get("note") or ""))
-            flow_results.append(flow)
-
-        adj_results = []
-        for i, row in enumerate(adj_in, start=1):
-            category = str(row.get("category") or "")
-            if category not in _SHARE_CATEGORIES:
-                raise AccountValidationError(
-                    f"share_adjustments 第 {i} 行 category 非法 {category!r}"
-                    f"（允许 {sorted(_SHARE_CATEGORIES)}）")
-            adj = ledger.record_share_adjustment(
-                date=str(row.get("date") or date), symbol=str(row["symbol"]),
-                delta_shares=require_whole_int(row["delta_shares"], "delta_shares"),
-                category=category, reason=str(row.get("reason") or ""),
-                source=source,
-                event_id=str(row.get("event_id") or f"{import_id}:sa{i}"))
-            adj_results.append(adj)
-
-        fills_result = None
-        if fills_in:
-            fills_result = ledger.import_fills(
-                source, f"{import_id}", fills_in, default_date=date,
-                note="statement import")
-        return flow_results, adj_results, fills_result
-
-    cash_available = statement.get("cash_available")
-    cash = statement.get("cash")
-    if cash is not None and (cash_balance is not None
-                             or cash_available is not None):
-        raise AccountValidationError(
-            "cash 与 cash_balance/cash_available 只能提供一组")
-    snapshot_kwargs = {}
-    if cash is not None:
-        snapshot_kwargs["cash"] = _finite(cash, "cash")
-    else:
-        if cash_balance is None:
-            raise AccountValidationError("statement 缺 cash（或 cash_balance）")
-        snapshot_kwargs["cash_balance"] = _finite(cash_balance, "cash_balance")
-        if cash_available is not None:
-            snapshot_kwargs["cash_available"] = _finite(cash_available,
-                                                        "cash_available")
-
-    holdings = statement.get("holdings")
-    if holdings is None:
-        raise AccountValidationError("statement.holdings 必填（空仓传 []）")
-    normalized_holdings = []
-    for i, row in enumerate(holdings, start=1):
-        if not isinstance(row, dict):
-            raise AccountValidationError(f"holdings 第 {i} 行非映射: {row!r}")
-        for key in ("symbol", "shares"):
-            if row.get(key) is None:
-                raise AccountValidationError(f"holdings 第 {i} 行缺 {key}: {row!r}")
-        item = {"symbol": str(row["symbol"]),
-                "shares": require_whole_int(row["shares"],
-                                             f"holdings 第 {i} 行 shares", 1)}
-        if row.get("available") is not None:
-            item["available"] = require_whole_int(row["available"], "available", 0)
-        if row.get("cost") is not None:
-            item["cost"] = _finite(row["cost"], "cost")
-        normalized_holdings.append(item)
-
-    def _import_snapshot():
-        return ledger.import_snapshot(
-            as_of=date, source=source, import_id=import_id,
-            holdings=normalized_holdings, raw=json.dumps(
-                statement, ensure_ascii=False, default=str), **snapshot_kwargs)
-
-    with ledger.transaction():
-        if ledger.confirmed_snapshot() is None:
-            # 首份日终快照作为基准，同日事实仅审计，不重复投影。
-            snapshot = _import_snapshot()
-            flow_results, adj_results, fills_result = _record_facts()
-        else:
-            # 后续先事实后快照；整份导入失败时一起回滚。
-            flow_results, adj_results, fills_result = _record_facts()
-            snapshot = _import_snapshot()
-
-    return {"snapshot": snapshot, "fills": fills_result,
-            "cash_flows": flow_results, "share_adjustments": adj_results}
-
-
-def import_fills_file(ledger: AccountLedger, path: str, *,
-                      source: str = "broker", default_date: str | None = None,
-                      batch_id: str | None = None):
-    """成交导入：规范 CSV 或 YAML/JSON {fills: [...]}（LIVE-V2-01）。
-
-    CSV 规范（首行表头必需，列名固定，选到列可缺）：
-      trade_id?,date?,symbol,side,quantity,price,
-      fee_commission?,fee_tax?,fee_transfer?,fee_other?,note?
-    行缺 date 时用 default_date（必填否则拒绝）；缺 trade_id 时按
-    "{batch}#r{行号}" 生成。不冒充兼容所有券商导出——异构列名请先转换。
-    """
-    import csv
-
-    suffix = Path(path).suffix.lower()
-    if suffix in {".yaml", ".yml"}:
-        payload = _load_yaml_map(path)
-        rows = payload.get("fills")
-    elif suffix == ".json":
-        rows = json.loads(Path(path).read_text(encoding="utf-8")).get("fills")
-    elif suffix == ".csv":
-        with open(path, encoding="utf-8", newline="") as handle:
-            reader = csv.DictReader(handle)
-            rows = []
-            for i, raw in enumerate(reader, start=1):
-                row = {k: v for k, v in raw.items()
-                       if k is not None and v is not None and str(v).strip() != ""}
-                for key in ("symbol", "side", "quantity", "price"):
-                    if key not in row:
-                        raise AccountValidationError(
-                            f"CSV 第 {i} 行缺必需列 {key}: {raw!r}")
-                rows.append(row)
-    else:
-        raise AccountValidationError(
-            f"不支持的成交文件格式 {suffix!r}（支持 .csv/.yaml/.json）")
-    if not isinstance(rows, list):
-        raise AccountValidationError("成交文件需是 {fills: [...]} 或 CSV 表")
-    if rows and any(str(r.get("date") or "").strip() == ""
-                    for r in rows) and not default_date:
-        raise AccountValidationError(
-            "存在缺 date 的成交行且未提供 --date 缺省成交日")
-    return ledger.import_fills(source, batch_id or Path(path).name, rows,
-                               default_date=default_date,
-                               note="fills file import")
-
+_OPEN = ("planned", "submitted", "partial", "unknown")
+_SHEET_KEYS = ("client_order_id", "action", "symbol", "quantity", "ref_price",
+               "trigger_price", "est_value", "reason", "depends_on", "notes")
 
 def _load_yaml_map(path: str) -> dict:
     import yaml
-
     if not Path(path).is_file():
         raise FileNotFoundError(f"文件不存在: {path}")
     payload = yaml.safe_load(Path(path).read_text(encoding="utf-8")) or {}
@@ -228,210 +33,224 @@ def _load_yaml_map(path: str) -> dict:
         raise AccountValidationError(f"YAML 顶层必须是映射: {path}")
     return payload
 
+def _norm_statement_holdings(holdings) -> list[dict]:
+    if holdings is None:
+        raise AccountValidationError("statement.holdings 必填（空仓传 []）")
+    out = []
+    for i, row in enumerate(holdings, start=1):
+        if not isinstance(row, dict) or any(row.get(k) is None for k in ("symbol", "shares")):
+            raise AccountValidationError(f"holdings 第 {i} 行非法或缺 symbol/shares: {row!r}")
+        item = {"symbol": str(row["symbol"]),
+                "shares": require_whole_int(row["shares"], f"holdings 第 {i} 行 shares", 1)}
+        if row.get("available") is not None:
+            item["available"] = require_whole_int(row["available"], "available", 0)
+        if row.get("cost") is not None:
+            item["cost"] = require_finite(row["cost"], "cost")
+        out.append(item)
+    return out
 
-def status_payload(ledger: AccountLedger,
-                   session: StrategySession | None = None) -> dict:
-    """status 命令载荷：确认基准、未决差异、投影、政策、启用与在途订单。"""
-    status = ledger.status()
-    payload = {
-        "account_id": ledger.account_id,
-        "broker": ledger.broker,
-        "history_incomplete": status.history_incomplete,
-        "confirmed": (_snapshot_dict(status.confirmed_snapshot)
-                      if status.confirmed_snapshot else None),
-        "pending_candidates": [
-            {"snapshot_id": c.snapshot_id, "as_of": c.as_of,
-             "source": c.source, "import_id": c.import_id,
-             "diffs": _diff_dict(c.diff)}
-            for c in status.pending],
-    }
-    if status.projected is not None:
-        payload["projection"] = {
-            "base_as_of": status.projected.base_as_of,
-            "cash": round(status.projected.cash, 2),
-            "cash_available": round(status.projected.cash_available, 2),
-            "holdings": {s: h.shares for s, h in
-                         sorted(status.projected.holdings.items())},
-        }
-        payload["policies"] = ledger.effective_policies()
-    if session is not None:
-        activation = session.active_activation()
-        if activation is not None:
-            payload["activation"] = {
-                "activation_id": activation.activation_id,
-                "effective_date": activation.effective_date,
-                "strategy": activation.identity.name,
-                "config_hash": activation.identity.config_hash[:12],
-                "status": activation.status,
-            }
-        plans = session.plans
-        payload["outstanding_reserved"] = round(
-            plans.outstanding_reserved(), 2)
-        open_orders = [o for o in plans.orders()
-                       if o.status in ("planned", "submitted", "partial",
-                                       "unknown")]
-        payload["open_orders"] = [_order_dict(o) for o in open_orders]
-        active_plans = plans.plans(status="active") + plans.plans(
-            status="partial")
-        payload["active_plans"] = [
-            {"plan_id": p.plan_id, "status": p.status,
-             "signal_date": p.signal_date, "trade_date": p.trade_date,
-             "expiry_date": p.expiry_date}
-            for p in active_plans]
-    return payload
+def import_statement(ledger: AccountLedger, statement: dict, *, source: str = "broker") -> dict:
+    """对账单一站式导入：首份快照先立基准，后续先事实后快照（整体原子）。"""
+    if not isinstance(statement, dict):
+        raise AccountValidationError(f"statement 必须是映射: {type(statement).__name__}")
+    if len(date := str(statement.get("date") or "")) != 8 or not date.isdigit():
+        raise AccountValidationError(f"statement.date 需为 YYYYMMDD: {date!r}")
+    import_id = str(statement.get("import_id") or f"{source}:{date}")
+    flows_in, adj_in, fills_in = (statement.get(k) or [] for k in (
+        "cash_flows", "share_adjustments", "fills"))
+    for label, items in (("cash_flows", flows_in), ("share_adjustments", adj_in),
+                         ("fills", fills_in)):
+        if not isinstance(items, list):
+            raise AccountValidationError(f"statement.{label} 必须是列表")
+    cash, cbal, cavail = (statement.get(k) for k in ("cash", "cash_balance", "cash_available"))
+    if cash is not None and (cbal is not None or cavail is not None):
+        raise AccountValidationError("cash 与 cash_balance/cash_available 只能提供一组")
+    if cash is not None:
+        snap_kw = {"cash": require_finite(cash, "cash")}
+    elif cbal is not None:
+        snap_kw = {"cash_balance": require_finite(cbal, "cash_balance"),
+                   **({"cash_available": require_finite(cavail, "cash_available")}
+                      if cavail is not None else {})}
+    else:
+        raise AccountValidationError("statement 缺 cash（或 cash_balance）")
+    norm_holdings = _norm_statement_holdings(statement.get("holdings"))
 
+    def record_facts():
+        def check_cat(label, idx, raw, allowed):
+            if (cat := str(raw.get("category") or "")) not in allowed:
+                raise AccountValidationError(f"{label} 第 {idx} 行 category 非法: {cat!r}")
+            return cat
 
-def _snapshot_dict(snapshot) -> dict:
-    return {"snapshot_id": snapshot.snapshot_id, "as_of": snapshot.as_of,
-            "source": snapshot.source, "import_id": snapshot.import_id,
-            "status": snapshot.status,
-            "cash_balance": snapshot.cash_balance,
-            "cash_available": snapshot.cash_available,
-            "holdings": {s: h.shares for s, h in
-                         sorted(snapshot.holdings.items())}}
+        flows = [ledger.record_cash_flow(
+            date=str(r.get("date") or date),
+            category=check_cat("cash_flows", i, r, _CASH_CATEGORIES),
+            symbol=str(r.get("symbol") or ""),
+            amount=require_finite(r.get("amount"), f"cash_flows 第 {i} 行 amount"),
+            source=source, event_id=str(r.get("event_id") or f"{import_id}:cf{i}"),
+            note=str(r.get("note") or "")) for i, r in enumerate(flows_in, start=1)]
+        adjs = [ledger.record_share_adjustment(
+            date=str(r.get("date") or date), symbol=str(r["symbol"]),
+            category=check_cat("share_adjustments", i, r, _SHARE_CATEGORIES),
+            delta_shares=require_whole_int(r["delta_shares"], "delta_shares"),
+            reason=str(r.get("reason") or ""), source=source,
+            event_id=str(r.get("event_id") or f"{import_id}:sa{i}"))
+            for i, r in enumerate(adj_in, start=1)]
+        fills = ledger.import_fills(source, import_id, fills_in, default_date=date,
+                                    note="statement import") if fills_in else None
+        return flows, adjs, fills
 
+    def import_snap():
+        return ledger.import_snapshot(
+            as_of=date, source=source, import_id=import_id, holdings=norm_holdings,
+            raw=json.dumps(statement, ensure_ascii=False, default=str), **snap_kw)
 
+    with ledger.transaction():
+        if ledger.confirmed_snapshot() is None:
+            snapshot, (flows, adjs, fills_res) = import_snap(), record_facts()
+        else:
+            (flows, adjs, fills_res), snapshot = record_facts(), import_snap()
+    return {"snapshot": snapshot, "fills": fills_res, "cash_flows": flows,
+            "share_adjustments": adjs}
+
+def import_fills_file(ledger: AccountLedger, path: str, *, source: str = "broker",
+                      default_date: str | None = None, batch_id: str | None = None):
+    """成交导入：规范 CSV 或 YAML/JSON {fills: [...]}。"""
+    p = Path(path)
+    if (suffix := p.suffix.lower()) in {".yaml", ".yml", ".json"}:
+        rows = (_load_yaml_map(path) if suffix != ".json"
+                else json.loads(p.read_text(encoding="utf-8"))).get("fills")
+    elif suffix == ".csv":
+        with open(path, encoding="utf-8", newline="") as handle:
+            rows = []
+            for i, raw in enumerate(csv.DictReader(handle), start=1):
+                row = {k: v for k, v in raw.items() if k and v and str(v).strip()}
+                if miss := [k for k in ("symbol", "side", "quantity", "price") if k not in row]:
+                    raise AccountValidationError(f"CSV 第 {i} 行缺必需列 {miss[0]}: {raw!r}")
+                rows.append(row)
+    else:
+        raise AccountValidationError(f"不支持的成交文件格式 {suffix!r}")
+    if not isinstance(rows, list):
+        raise AccountValidationError("成交文件需是 {fills: [...]} 或 CSV 表")
+    if rows and any(not str(r.get("date") or "").strip() for r in rows) and not default_date:
+        raise AccountValidationError("存在缺 date 的成交行且未提供 --date 缺省成交日")
+    return ledger.import_fills(source, batch_id or p.name, rows,
+                               default_date=default_date, note="fills file import")
+
+def _snapshot_dict(s) -> dict:
+    return {"snapshot_id": s.snapshot_id, "as_of": s.as_of, "source": s.source,
+            "import_id": s.import_id, "status": s.status, "cash_balance": s.cash_balance,
+            "cash_available": s.cash_available,
+            "holdings": {k: h.shares for k, h in sorted(s.holdings.items())}}
 def _diff_dict(diff) -> dict:
-    """SnapshotDiff → JSON 载荷（expected=账本投影，actual=券商）。"""
     if diff is None:
         return {}
-    cash = diff.cash
-    return {"cash": ({"expected": round(cash.expected, 2),
-                      "actual": round(cash.actual, 2),
-                      "delta": round(cash.delta, 2)}
-                     if cash is not None else None),
-            "holdings": {s: {"expected": d.expected, "actual": d.actual,
-                             "delta": d.delta}
+    c = diff.cash
+    return {"cash": ({"expected": round(c.expected, 2), "actual": round(c.actual, 2),
+                      "delta": round(c.delta, 2)} if c is not None else None),
+            "holdings": {s: {"expected": d.expected, "actual": d.actual, "delta": d.delta}
                          for s, d in sorted(diff.holding_diffs.items())}}
+def _order_dict(o) -> dict:
+    return {"client_order_id": o.client_order_id, "plan_id": o.plan_id, "kind": o.kind,
+            "symbol": o.symbol, "side": o.side, "status": o.status, "planned_qty": o.planned_qty,
+            "filled_qty": o.filled_qty, "ref_price": o.ref_price,
+            "budget_reserved": round(o.budget_reserved, 2), "reason": o.reason,
+            "depends_on": sorted(o.proceeds_alloc), "warnings": list(o.warnings)}
 
-
-def _order_dict(order) -> dict:
-    return {
-        "client_order_id": order.client_order_id, "plan_id": order.plan_id,
-        "kind": order.kind, "symbol": order.symbol, "side": order.side,
-        "status": order.status, "planned_qty": order.planned_qty,
-        "filled_qty": order.filled_qty, "ref_price": order.ref_price,
-        "budget_reserved": round(order.budget_reserved, 2),
-        "reason": order.reason,
-        "depends_on": sorted(order.proceeds_alloc),
-        "warnings": list(order.warnings),
-    }
-
+def status_payload(ledger: AccountLedger, session: StrategySession | None = None) -> dict:
+    """status 命令载荷。"""
+    st = ledger.status()
+    payload: dict = {
+        "account_id": ledger.account_id, "broker": ledger.broker,
+        "history_incomplete": st.history_incomplete,
+        "confirmed": _snapshot_dict(st.confirmed_snapshot) if st.confirmed_snapshot else None,
+        "pending_candidates": [{"snapshot_id": c.snapshot_id, "as_of": c.as_of, "source": c.source,
+                                "import_id": c.import_id, "diffs": _diff_dict(c.diff)}
+                               for c in st.pending]}
+    if (proj := st.projected) is not None:
+        payload["projection"] = {
+            "base_as_of": proj.base_as_of, "cash": round(proj.cash, 2),
+            "cash_available": round(proj.cash_available, 2),
+            "holdings": {s: h.shares for s, h in sorted(proj.holdings.items())}}
+        payload["policies"] = ledger.effective_policies()
+    if session is not None:
+        if (act := session.active_activation()) is not None:
+            payload["activation"] = {
+                "activation_id": act.activation_id, "effective_date": act.effective_date,
+                "strategy": act.identity.name, "config_hash": act.identity.config_hash[:12],
+                "status": act.status}
+        plans = session.plans
+        payload.update(
+            outstanding_reserved=round(plans.outstanding_reserved(), 2),
+            open_orders=[_order_dict(o) for o in plans.orders() if o.status in _OPEN],
+            active_plans=[{"plan_id": p.plan_id, "status": p.status, "signal_date": p.signal_date,
+                           "trade_date": p.trade_date, "expiry_date": p.expiry_date}
+                          for p in plans.plans(status="active") + plans.plans(status="partial")])
+    return payload
 
 def preview_payload(view) -> dict:
-    """预览命令载荷：决策输入版本 + 订单草稿 + 跳过/警告 + 可读操作行。"""
+    """预览命令载荷。"""
+    b = view.orders.budget
     return {
-        "is_trial": view.is_trial,
-        "activation_id": view.activation_id,
-        "snapshot_id": view.snapshot_id,
-        "signal_date": view.signal_date,
-        "trade_date": view.trade_date,
-        "expiry_date": view.expiry_date,
-        "decision_hash": view.decision_hash,
-        "replay_days": view.replay_days,
-        "total_value": round(view.total_value, 2),
-        "visible_holdings": dict(view.visible_holdings),
-        "actions": view.actions,
-        "orders": [o.canonical() | {"seq": o.seq} for o in view.orders.orders],
-        "skipped": [dict(s) for s in view.orders.skipped],
-        "warnings": list(view.warnings),
-        "budget": {
-            "cash_available": round(view.orders.budget.cash_available, 2),
-            "outstanding_reserved": round(
-                view.orders.budget.outstanding_reserved, 2),
-            "blocked_reason": view.orders.budget.blocked_reason,
-        },
-        "instruction_sheet": [
-            {"client_order_id": row["client_order_id"],
-             "action": row["action"], "symbol": row["symbol"],
-             "quantity": row["quantity"], "ref_price": row["ref_price"],
-             "trigger_price": row["trigger_price"],
-             "est_value": row["est_value"], "reason": row["reason"],
-             "depends_on": row["depends_on"], "notes": row["notes"]}
-            for row in ManualExecutor().instruction_sheet_from(view.orders)],
-    }
+        "is_trial": view.is_trial, "activation_id": view.activation_id,
+        "snapshot_id": view.snapshot_id, "signal_date": view.signal_date,
+        "trade_date": view.trade_date, "expiry_date": view.expiry_date,
+        "decision_hash": view.decision_hash, "replay_days": view.replay_days,
+        "total_value": round(view.total_value, 2), "visible_holdings": dict(view.visible_holdings),
+        "actions": view.actions, "orders": [o.canonical() | {"seq": o.seq}
+                                            for o in view.orders.orders],
+        "skipped": [dict(s) for s in view.orders.skipped], "warnings": list(view.warnings),
+        "budget": {"cash_available": round(b.cash_available, 2),
+                   "outstanding_reserved": round(b.outstanding_reserved, 2),
+                   "blocked_reason": b.blocked_reason},
+        "instruction_sheet": [{k: r[k] for k in _SHEET_KEYS}
+                              for r in ManualExecutor().instruction_sheet_from(view.orders)]}
 
-
-def render_status_table(payload: dict) -> str:
-    """人类可读 status 概览（CLI 表格输出）。"""
-    lines = []
-    confirmed = payload.get("confirmed")
-    if confirmed:
-        lines.append(f"确认基准: snapshot {confirmed['snapshot_id']}"
-                     f" @ {confirmed['as_of']}（{confirmed['source']}"
-                     f"/{confirmed['import_id']}）")
-        lines.append(f"现金: 余额 {confirmed['cash_balance']:.2f}"
-                     f" / 可用 {confirmed['cash_available']:.2f}")
-        holdings = confirmed["holdings"]
-        lines.append("持仓: " + (", ".join(
-            f"{s}×{n}" for s, n in holdings.items()) if holdings else "空仓"))
+def render_status_table(p: dict) -> str:
+    """人类可读 status 概览。"""
+    if (c := p.get("confirmed")):
+        h = c["holdings"]
+        lines = [
+            f"确认基准: snapshot {c['snapshot_id']} @ {c['as_of']}"
+            f"（{c['source']}/{c['import_id']}）",
+            f"现金: 余额 {c['cash_balance']:.2f} / 可用 {c['cash_available']:.2f}",
+            "持仓: " + (", ".join(f"{s}×{n}" for s, n in h.items()) if h else "空仓")]
     else:
-        lines.append("确认基准: 无（先导入并确认快照）")
-    pending = payload.get("pending_candidates") or []
-    if pending:
-        lines.append(f"待确认差异: {len(pending)} 笔候选"
-                     f"（最新 snapshot {pending[-1]['snapshot_id']}"
-                     f" @ {pending[-1]['as_of']}）")
-    projection = payload.get("projection") or {}
-    if projection:
-        lines.append(f"投影: 现金 {projection['cash']:.2f}"
-                     f"（可用 {projection['cash_available']:.2f}），"
-                     f"持仓 {len(projection['holdings'])} 只")
-    policies = payload.get("policies") or {}
-    observe = sorted(s for s, p in policies.items() if p == POLICY_OBSERVE)
-    if observe:
-        lines.append(f"observe（人工保留）: {', '.join(observe)}")
-    activation = payload.get("activation")
-    if activation:
-        lines.append(f"启用策略: {activation['strategy']}"
-                     f" @ {activation['effective_date']}"
-                     f"（activation {activation['activation_id']}，"
-                     f"{activation['status']}）")
-    reserved = payload.get("outstanding_reserved")
-    if reserved is not None:
-        lines.append(f"预算预留（在途订单）: {reserved:.2f}")
-    open_orders = payload.get("open_orders") or []
-    if open_orders:
-        lines.append("在途订单:")
-        for o in open_orders:
-            lines.append(
-                f"  {o['client_order_id']}  {o['action'] if 'action' in o else o['kind']}"
-                f" {o['symbol']} {o['filled_qty']}/{o['planned_qty']} 股"
-                f" [{o['status']}] {o['reason']}")
+        lines = ["确认基准: 无（先导入并确认快照）"]
+    if (pend := p.get("pending_candidates")):
+        lines.append(f"待确认差异: {len(pend)} 笔候选"
+                     f"（最新 {pend[-1]['snapshot_id']} @ {pend[-1]['as_of']}）")
+    if (proj := p.get("projection")):
+        lines.append(f"投影: 现金 {proj['cash']:.2f}（可用 {proj['cash_available']:.2f}），"
+                     f"持仓 {len(proj['holdings'])} 只")
+    if (obs := sorted(s for s, pol in (p.get("policies") or {}).items() if pol == POLICY_OBSERVE)):
+        lines.append(f"observe（人工保留）: {', '.join(obs)}")
+    if (a := p.get("activation")):
+        lines.append(f"启用策略: {a['strategy']} @ {a['effective_date']}"
+                     f"（activation {a['activation_id']}，{a['status']}）")
+    if p.get("outstanding_reserved") is not None:
+        lines.append(f"预算预留（在途订单）: {p['outstanding_reserved']:.2f}")
+    if (oo := p.get("open_orders")):
+        lines += ["在途订单:"] + [
+            f"  {o['client_order_id']}  {o.get('action', o['kind'])} {o['symbol']}"
+            f" {o['filled_qty']}/{o['planned_qty']} 股 [{o['status']}] {o['reason']}" for o in oo]
     return "\n".join(lines)
 
-
-def render_preview_table(payload: dict) -> str:
-    """人类可读操作单（CLI 表格输出）。"""
-    lines = [
-        f"信号日 {payload['signal_date']} → 执行日 {payload['trade_date']}"
-        f"（decision {payload['decision_hash'][:12]}…，"
-        f"总资产 {payload['total_value']:.2f}）",
-    ]
-    budget = payload.get("budget") or {}
-    if budget.get("blocked_reason"):
-        lines.append(f"预算阻止: {budget['blocked_reason']}")
-    sheet = payload.get("instruction_sheet") or []
-    if sheet:
+def render_preview_table(p: dict) -> str:
+    """人类可读操作单。"""
+    lines = [f"信号日 {p['signal_date']} → 执行日 {p['trade_date']}"
+             f"（decision {p['decision_hash'][:12]}…，总资产 {p['total_value']:.2f}）"]
+    if (reason := (p.get("budget") or {}).get("blocked_reason")):
+        lines.append(f"预算阻止: {reason}")
+    if (sheet := p.get("instruction_sheet")):
         lines.append("操作单:")
-        for row in sheet:
-            trigger = (f" 触发价 {row['trigger_price']:.2f}"
-                       if row.get("trigger_price") else "")
-            depends = (f"（依赖 {','.join(row['depends_on'])} 先成交）"
-                       if row.get("depends_on") else "")
-            lines.append(
-                f"  {row['action']} {row['symbol']} {row['quantity']} 股"
-                f" @参考 {row['ref_price']:.2f}{trigger}"
-                f" ≈{row['est_value']:.0f} 元 [{row['reason']}]{depends}")
-            for note in row["notes"]:
-                lines.append(f"    - {note}")
+        for r in sheet:
+            trig = f" 触发价 {r['trigger_price']:.2f}" if r.get("trigger_price") else ""
+            dep = f"（依赖 {','.join(r['depends_on'])} 先成交）" if r.get("depends_on") else ""
+            lines += [f"  {r['action']} {r['symbol']} {r['quantity']} 股 @参考 {r['ref_price']:.2f}"
+                      f"{trig} ≈{r['est_value']:.0f} 元 [{r['reason']}]{dep}",
+                      *(f"    - {n}" for n in r["notes"])]
     else:
         lines.append("操作单: 无订单（策略无动作或全部被跳过）")
-    skipped = payload.get("skipped") or []
-    if skipped:
-        lines.append("跳过: " + "; ".join(
-            f"{s['symbol']}（{s['reason']}）" for s in skipped))
-    warnings = payload.get("warnings") or []
-    for warning in warnings:
-        lines.append(f"警告: {warning}")
-    return "\n".join(lines)
+    if (sk := p.get("skipped")):
+        lines.append("跳过: " + "; ".join(f"{s['symbol']}（{s['reason']}）" for s in sk))
+    return "\n".join(lines + [f"警告: {w}" for w in p.get("warnings") or ()])

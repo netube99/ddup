@@ -4,45 +4,24 @@ import pytest
 from btcore.factors.expr import evaluate_expr, extract_expr_names, validate_expr
 
 
-def test_simple_expr():
-    df = pd.DataFrame({"close": [10.0, 20.0, 5.0]}, index=["A", "B", "C"])
-    result = evaluate_expr(df, "1 / close")
-    assert result["A"] == 0.1
-    assert result["B"] == 0.05
-    assert result["C"] == 0.2
+def test_simple_and_where_expr():
+    r1 = evaluate_expr(pd.DataFrame({"close": [10., 20., 5.]}, index=list("ABC")), "1 / close")
+    assert (r1["A"], r1["B"], r1["C"]) == (0.1, 0.05, 0.2)
+    df = pd.DataFrame({"pe_ttm": [10., 0., -5., 20.]}, index=list("ABCD"))
+    r2 = evaluate_expr(df, "1 / pe_ttm", where="pe_ttm > 0")
+    assert r2["A"] == pytest.approx(0.1) and r2["D"] == pytest.approx(0.05)
+    assert pd.isna(r2["B"]) and pd.isna(r2["C"])
 
-
-def test_expr_with_where():
-    """where 统一为求值后掩码：被过滤行保留在索引里、值为 NaN。"""
-    df = pd.DataFrame(
-        {"pe_ttm": [10.0, 0.0, -5.0, 20.0]},
-        index=["A", "B", "C", "D"],
-    )
-    result = evaluate_expr(df, "1 / pe_ttm", where="pe_ttm > 0")
-    assert result["A"] == pytest.approx(0.1)
-    assert result["D"] == pytest.approx(0.05)
-    assert pd.isna(result["B"])
-    assert pd.isna(result["C"])
-
-
-def test_validate_rejects_call():
+@pytest.mark.parametrize("expr", ["__import__('os').system('ls')", "foo.bar"])
+def test_validate_rejects(expr):
     with pytest.raises(ValueError):
-        validate_expr("__import__('os').system('ls')")
+        validate_expr(expr)
 
-
-def test_validate_rejects_attribute():
-    with pytest.raises(ValueError):
-        validate_expr("foo.bar")
-
-
-def test_validate_accepts_arithmetic():
-    validate_expr("1 / close + pe_ttm * 2 - 3")
-
-
-def test_validate_accepts_comparison():
-    validate_expr("pe_ttm > 0")
-
+@pytest.mark.parametrize("expr", ["1 / close + pe_ttm * 2 - 3", "pe_ttm > 0"])
+def test_validate_accepts(expr):
+    validate_expr(expr)
 
 def test_extract_expr_names():
-    names = extract_expr_names("close + pe_ttm * 2 - amount / vol")
-    assert names == {"close", "pe_ttm", "amount", "vol"}
+    assert extract_expr_names("close + pe_ttm * 2 - amount / vol") == {
+        "close", "pe_ttm", "amount", "vol"
+    }

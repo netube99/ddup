@@ -1,15 +1,9 @@
 #!/usr/bin/env python3
-"""Check project skills and canonical documentation against executable facts.
-
-The check is deliberately semantic at the boundaries where words can drift:
-operators, select/filter/condition keys, engine defaults, ML metadata, CLI
-flags, skill frontmatter, and local Markdown links. It does not try to verify
-prose quality or duplicate the full engine test suite.
-"""
-
+"""Check project skills and canonical documentation against executable facts."""
 from __future__ import annotations
 
 import ast
+import contextlib
 import re
 import sys
 from pathlib import Path
@@ -18,376 +12,165 @@ from urllib.parse import unquote
 import yaml
 
 ROOT = Path(__file__).resolve().parent.parent
-SKILLS_DIR = ROOT / ".agents" / "skills"
-DOCS_DIR = ROOT / "docs"
-SCRIPTS_DIR = ROOT / "scripts"
-
+SKILLS_DIR, DOCS_DIR, SCRIPTS_DIR = ROOT / ".agents/skills", ROOT / "docs", ROOT / "scripts"
 EXPECTED_SKILLS = {
-    "ddup-backtest-analysis",
-    "ddup-experiment-design",
-    "ddup-factor-research",
-    "ddup-live-ops",
-    "ddup-ml-research",
-    "ddup-research-loop",
-    "ddup-review-gate",
-    "ddup-strategy-craft",
+    "ddup-backtest-analysis", "ddup-experiment-design", "ddup-factor-research", "ddup-live-ops",
+    "ddup-ml-research", "ddup-research-loop", "ddup-review-gate", "ddup-strategy-craft",
 }
-
+_DOCS = ("backend_guide.md", "factor_library.md", "factor_research.md", "strategy_guide.md",
+         "strategy_patterns.md", "cli_and_research.md", "results_analysis.md", "ml_guide.md",
+         "live_guide.md", "development.md", "review_protocol.md")
+_FLAG_RE = re.compile(r"(?<![\w-])--([a-z0-9][a-z0-9-]*)")
 
 def _load_skills() -> dict[str, str]:
-    return {
-        path.parent.name: path.read_text(encoding="utf-8")
-        for path in sorted(SKILLS_DIR.glob("*/SKILL.md"))
-    }
-
-
-def _between(text: str, start: str, end: str | None = None) -> str:
-    start_at = text.find(start)
-    if start_at < 0:
-        return ""
-    start_at += len(start)
-    if end is None:
-        return text[start_at:]
-    end_at = text.find(end, start_at)
-    return text[start_at:] if end_at < 0 else text[start_at:end_at]
-
-
+    return {p.parent.name: p.read_text("utf-8") for p in sorted(SKILLS_DIR.glob("*/SKILL.md"))}
+def _doc(name: str) -> str: return (DOCS_DIR / name).read_text("utf-8")
+def _without_fences(text: str) -> str: return re.sub(r"```.*?```", "", text, flags=re.S)
 def _section(text: str, anchor: str, next_anchor: str | None = None) -> str:
-    marker = f'<a id="{anchor}"></a>'
-    end_marker = f'<a id="{next_anchor}"></a>' if next_anchor else None
-    return _between(text, marker, end_marker)
-
-
+    if (s := text.find(tag := f'<a id="{anchor}"></a>')) < 0:
+        return ""
+    e = text.find(f'<a id="{next_anchor}"></a>', s := s + len(tag)) if next_anchor else -1
+    return text[s:] if e < 0 else text[s:e]
 def _first_table_tokens(section: str) -> set[str]:
-    for block in re.split(r"\n\s*\n", section):
-        if re.search(r"^\|\s*[^|\n]+\s*\|", block, re.M):
-            return set(
-                re.findall(
-                    r"^\|\s*`([A-Za-z_][A-Za-z0-9_]*)`\s*\|",
-                    block,
-                    re.M,
-                )
-            )
-    return set()
-
-
-def _backticks(text: str) -> set[str]:
-    return set(re.findall(r"`([A-Za-z_][A-Za-z0-9_]*)`", text))
-
+    return next((set(re.findall(r"^\|\s*`([A-Za-z_][A-Za-z0-9_]*)`\s*\|", b, re.M))
+                 for b in re.split(r"\n\s*\n", section)
+                 if re.search(r"^\|\s*[^|\n]+\s*\|", b, re.M)), set())
+def _cli_flags() -> set[str]:
+    return {"help", "version"}.union(
+        *(re.findall(r"[\"']--([a-z0-9][a-z0-9-]*)[\"']", s.read_text("utf-8"))
+          for s in SCRIPTS_DIR.glob("*.py")))
+def _check_table(name: str, anchor: str, next_a: str | None, code: set[str],
+                 label: str, errors: list[str], split_on: str | None = None) -> None:
+    sec = _section(_doc(name), anchor, next_a)
+    doc = _first_table_tokens(sec.split(split_on, 1)[0] if split_on else sec)
+    if (p := doc - code) or (m := code - doc):
+        errors.append(f"{label}: phantom={sorted(p)} missing={sorted(m)}")
+def _parse_literal(token: str) -> object:
+    if (val := token.strip().strip("`")) in {"", "—", "自动推导"}:
+        return None
+    for fn in (ast.literal_eval, float):
+        with contextlib.suppress(ValueError, TypeError, SyntaxError):
+            return fn(val)
+    return val
+def _engine_defaults() -> dict[str, object]:
+    from btcore import constants as c
+    out: dict[str, object] = {}
+    for n in ast.walk(ast.parse((ROOT / "btcore/engine.py").read_text("utf-8"))):
+        if (isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr == "get"
+                and getattr(n.func.value, "id", None) == "config" and len(n.args) >= 2
+                and isinstance(n.args[0], ast.Constant) and isinstance(n.args[0].value, str)):
+            with contextlib.suppress(ValueError, TypeError):
+                out[n.args[0].value] = ast.literal_eval(n.args[1])
+    return {**out, "commission_rate": c.COMMISSION_RATE, "min_commission": c.MIN_COMMISSION,
+            "stamp_tax_rate": c.STAMP_TAX_RATE, "transfer_fee_rate": c.TRANSFER_FEE_RATE}
+def _markdown_anchors(text: str) -> set[str]:
+    clean = _without_fences(text)
+    anchors = set(re.findall(r'<a\s+id=["\']([^"\']+)["\']', clean))
+    for h in re.findall(r"^#{1,6}\s+(.+)$", clean, re.M):
+        head = re.sub(r"[`*~]|<[^>]+>", "", h).strip().lower()
+        slug = "".join(c if c.isalnum() or c in "-_" else "-" if c.isspace() else "" for c in head)
+        anchors.add(re.sub(r"-+", "-", slug).strip("-"))
+    return anchors
 
 def check_skill_inventory(skills: dict[str, str], errors: list[str]) -> None:
-    found = set(skills)
-    missing = EXPECTED_SKILLS - found
-    extra = found - EXPECTED_SKILLS
-    if missing:
-        errors.append(f"skills: 缺少任务入口 {sorted(missing)}")
-    if extra:
-        errors.append(f"skills: 出现未登记任务入口 {sorted(extra)}")
-
+    errors += [f"skills: {lbl}任务入口 {sorted(diff)}" for lbl, diff in (
+        ("缺少", EXPECTED_SKILLS - set(skills)), ("出现未登记", set(skills) - EXPECTED_SKILLS))
+        if diff]
     for name, text in skills.items():
         if not text.startswith("---\n"):
             errors.append(f"{name}: SKILL.md 缺少 YAML frontmatter")
             continue
         try:
-            _, frontmatter, _ = text.split("---", 2)
-            meta = yaml.safe_load(frontmatter) or {}
+            m = yaml.safe_load(text.split("---", 2)[1]) or {}
         except (ValueError, yaml.YAMLError) as exc:
             errors.append(f"{name}: frontmatter 无法解析: {exc}")
             continue
-        if meta.get("name") != name:
-            errors.append(f"{name}: frontmatter name={meta.get('name')!r} 与目录不一致")
-        description = meta.get("description")
-        if not isinstance(description, str) or len(description.strip()) < 20:
-            errors.append(f"{name}: description 缺失或过短")
-
-
+        desc = m.get("description")
+        errors += [msg for c, msg in (
+            (m.get("name") != name, f"{name}: frontmatter name={m.get('name')!r} 与目录不一致"),
+            (not isinstance(desc, str) or len(desc.strip()) < 20,
+             f"{name}: description 缺失或过短")) if c]
 def check_cli_flags(skills: dict[str, str], errors: list[str]) -> None:
-    """Require flags named by skills to exist in at least one project CLI."""
-    valid: set[str] = set()
-    for source in SCRIPTS_DIR.glob("*.py"):
-        text = source.read_text(encoding="utf-8")
-        valid.update(re.findall(r"[\"']--([a-z0-9][a-z0-9-]*)[\"']", text))
-    valid.update({"help", "version"})
-
-    for name, text in skills.items():
-        mentioned = set(re.findall(r"(?<![\w-])--([a-z0-9][a-z0-9-]*)", text))
-        for flag in sorted(mentioned - valid):
-            errors.append(f"{name}: --{flag} 不存在于任何 scripts/*.py 的 argparse")
-
-
+    valid = _cli_flags()
+    errors += [f"{n}: --{f} 不存在于任何 scripts/*.py 的 argparse"
+               for n, txt in skills.items() for f in sorted(set(_FLAG_RE.findall(txt)) - valid)]
 def check_doc_cli_flags(errors: list[str]) -> None:
-    """Check flags used alongside project CLI paths in current documentation."""
-    valid: set[str] = set()
-    for source in SCRIPTS_DIR.glob("*.py"):
-        text = source.read_text(encoding="utf-8")
-        valid.update(re.findall(r"[\"']--([a-z0-9][a-z0-9-]*)[\"']", text))
-    valid.update({"help", "version"})
-
-    sources = [
-        ROOT / "README.md",
-        ROOT / "AGENTS.md",
-        ROOT / "ARCHITECTURE.md",
-        *(DOCS_DIR / name for name in ("backend_guide.md", "factor_library.md",
-         "factor_research.md", "strategy_guide.md", "strategy_patterns.md",
-         "cli_and_research.md", "results_analysis.md", "ml_guide.md",
-         "live_guide.md", "development.md", "review_protocol.md")),
-    ]
-    for source in sources:
-        text = source.read_text(encoding="utf-8").replace("\\\n", " ")
-        for line in text.splitlines():
-            if "scripts/" not in line:
-                continue
-            for flag in set(re.findall(r"(?<![\w-])--([a-z0-9][a-z0-9-]*)", line)):
-                if flag not in valid:
-                    errors.append(
-                        f"{source.relative_to(ROOT)}: --{flag} 不存在于项目 CLI argparse"
-                    )
-
-
+    valid, srcs = _cli_flags(), (ROOT / "README.md", ROOT / "AGENTS.md", ROOT / "ARCHITECTURE.md",
+                                 *(DOCS_DIR / n for n in _DOCS))
+    errors += [f"{s.relative_to(ROOT)}: --{f} 不存在于项目 CLI argparse" for s in srcs
+               for ln in s.read_text("utf-8").replace("\\\n", " ").splitlines()
+               if "scripts/" in ln for f in set(_FLAG_RE.findall(ln)) - valid]
 def check_factor_ops(errors: list[str]) -> None:
     from btcore.factors.ops import OP_NAMES
-
-    text = (DOCS_DIR / "factor_library.md").read_text(encoding="utf-8")
-    documented = _first_table_tokens(_section(text, "operators"))
-    phantom = documented - OP_NAMES
-    missing = set(OP_NAMES) - documented
-    if phantom:
-        errors.append(f"factor_library: 包含不存在的算子 {sorted(phantom)}")
-    if missing:
-        errors.append(f"factor_library: 未记录代码算子 {sorted(missing)}")
-
-
+    _check_table("factor_library.md", "operators", None, set(OP_NAMES), "factor_library", errors)
 def check_select_keys(errors: list[str]) -> None:
     from btcore.engine import _SELECT_KEYS
-
-    text = (DOCS_DIR / "strategy_guide.md").read_text(encoding="utf-8")
-    documented = _first_table_tokens(
-        _section(text, "select").split("### `calc_conditions", 1)[0]
-    )
-    if documented != set(_SELECT_KEYS):
-        errors.append(
-            "strategy_guide select: "
-            f"{sorted(documented)} != engine._SELECT_KEYS {sorted(_SELECT_KEYS)}"
-        )
-
-
+    _check_table("strategy_guide.md", "select", None, set(_SELECT_KEYS),
+                 "strategy_guide select", errors, "### `calc_conditions")
 def check_filter_rules(errors: list[str]) -> None:
     from btcore.strategy_loader import _KNOWN_FILTER_KEYS
-
-    text = (DOCS_DIR / "strategy_guide.md").read_text(encoding="utf-8")
-    documented = _first_table_tokens(_section(text, "filters", "condition-config"))
-    phantom = documented - _KNOWN_FILTER_KEYS
-    missing = set(_KNOWN_FILTER_KEYS) - documented
-    if phantom or missing:
-        errors.append(
-            "strategy_guide filter_rules: "
-            f"phantom={sorted(phantom)} missing={sorted(missing)}"
-        )
-
-
+    _check_table("strategy_guide.md", "filters", "condition-config", set(_KNOWN_FILTER_KEYS),
+                 "strategy_guide filter_rules", errors)
 def check_condition_keys(errors: list[str]) -> None:
     from btcore.strategy_loader import _CONDITION_KEYS
-
-    text = (DOCS_DIR / "strategy_guide.md").read_text(encoding="utf-8")
-    section = _section(text, "condition-config", "conditions")
-    documented = _backticks(section)
-    documented.update(re.findall(r"^\s*([a-z_]+):", section, re.M))
-    missing = set(_CONDITION_KEYS) - documented
-    if missing:
+    sec = _section(_doc("strategy_guide.md"), "condition-config", "conditions")
+    flat = {a or b for a, b in re.findall(r"`([A-Za-z_][A-Za-z0-9_]*)`|^\s*([a-z_]+):", sec, re.M)}
+    if missing := set(_CONDITION_KEYS) - flat:
         errors.append(f"strategy_guide conditions: 未记录 {sorted(missing)}")
-
-
-def _engine_defaults() -> dict[str, object]:
-    """Extract literal config.get defaults without importing the engine."""
-    source = (ROOT / "btcore" / "engine.py").read_text(encoding="utf-8")
-    tree = ast.parse(source)
-    defaults: dict[str, object] = {}
-    for node in ast.walk(tree):
-        if not (
-            isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Attribute)
-            and node.func.attr == "get"
-            and isinstance(node.func.value, ast.Name)
-            and node.func.value.id == "config"
-            and len(node.args) >= 2
-        ):
-            continue
-        key = node.args[0]
-        if not (isinstance(key, ast.Constant) and isinstance(key.value, str)):
-            continue
-        try:
-            defaults[key.value] = ast.literal_eval(node.args[1])
-        except (ValueError, TypeError):
-            continue
-
-    from btcore.constants import (
-        COMMISSION_RATE,
-        MIN_COMMISSION,
-        STAMP_TAX_RATE,
-        TRANSFER_FEE_RATE,
-    )
-
-    defaults.update(
-        commission_rate=COMMISSION_RATE,
-        min_commission=MIN_COMMISSION,
-        stamp_tax_rate=STAMP_TAX_RATE,
-        transfer_fee_rate=TRANSFER_FEE_RATE,
-    )
-    return defaults
-
-
-def _parse_literal(token: str) -> object:
-    value = token.strip().strip("`")
-    if value in {"", "—", "自动推导"}:
-        return None
-    try:
-        return ast.literal_eval(value)
-    except (ValueError, TypeError, SyntaxError):
-        try:
-            return float(value)
-        except ValueError:
-            return value
-
-
 def check_config_defaults(errors: list[str]) -> None:
-    text = (DOCS_DIR / "strategy_guide.md").read_text(encoding="utf-8")
-    section = _section(text, "config", "factors")
-    rows = re.findall(
-        r"^\|\s*`([A-Za-z_][A-Za-z0-9_]*)`\s*\|\s*[^|]+\|\s*([^|]+?)\s*\|",
-        section,
-        re.M,
-    )
-    documented = {key: _parse_literal(value) for key, value in rows}
-    for key, expected in sorted(_engine_defaults().items()):
-        if key not in documented:
-            errors.append(f"strategy_guide config: 未记录引擎键 {key}")
-            continue
-        actual = documented[key]
-        if actual is None:
-            continue
-        if actual != expected:
-            errors.append(
-                f"strategy_guide config {key}: doc={actual!r} engine={expected!r}"
-            )
-
-
+    sec = _section(_doc("strategy_guide.md"), "config", "factors")
+    doc = {k: _parse_literal(v) for k, v in re.findall(
+        r"^\|\s*`([A-Za-z_][A-Za-z0-9_]*)`\s*\|\s*[^|]+\|\s*([^|]+?)\s*\|", sec, re.M)}
+    errors += [f"strategy_guide config: 未记录引擎键 {k}" if k not in doc
+               else f"strategy_guide config {k}: doc={doc[k]!r} engine={exp!r}"
+               for k, exp in sorted(_engine_defaults().items())
+               if k not in doc or (doc[k] is not None and doc[k] != exp)]
 def check_ml_contract(errors: list[str]) -> None:
     from btcore.ml.spec import META_VERSION, SUPPORTED_STATE_FEATURES
-
-    text = (DOCS_DIR / "ml_guide.md").read_text(encoding="utf-8")
-    if f"META_VERSION == {META_VERSION}" not in text:
+    txt = _doc("ml_guide.md")
+    if f"META_VERSION == {META_VERSION}" not in txt:
         errors.append(f"ml_guide: 未写明 META_VERSION == {META_VERSION}")
-    for version in set(re.findall(r"META_VERSION == (\d+)", text)) - {
-        str(META_VERSION)
-    }:
-        errors.append(f"ml_guide: META_VERSION == {version} 与代码 {META_VERSION} 冲突")
-    for feature in sorted(SUPPORTED_STATE_FEATURES):
-        if feature not in text:
-            errors.append(f"ml_guide: 未记录账户态特征 {feature}")
-
-
+    errors += [f"ml_guide: META_VERSION == {v} 与代码 {META_VERSION} 冲突"
+               for v in set(re.findall(r"META_VERSION == (\d+)", txt)) - {str(META_VERSION)}]
+    errors += [f"ml_guide: 未记录账户态特征 {f}"
+               for f in sorted(SUPPORTED_STATE_FEATURES) if f not in txt]
 def check_factor_arithmetic(errors: list[str]) -> None:
-    text = (DOCS_DIR / "factor_library.md").read_text(encoding="utf-8")
-    section = _section(text, "boolean-score", "operators")
-    if "* 1" not in section:
-        errors.append("factor_library: 布尔计分示例未显式使用 `* 1`")
-    if "布尔值可直接相加" in section:
-        errors.append("factor_library: 仍宣称布尔值可直接相加")
-
-
-def _slugify(heading: str) -> str:
-    heading = re.sub(r"<[^>]+>", "", heading)
-    heading = re.sub(r"[`*~]", "", heading).strip().lower()
-    out: list[str] = []
-    for char in heading:
-        if char.isalnum() or char in "-_":
-            out.append(char)
-        elif char.isspace():
-            out.append("-")
-    return re.sub(r"-+", "-", "".join(out)).strip("-")
-
-
-def _without_fences(text: str) -> str:
-    return re.sub(r"```.*?```", "", text, flags=re.S)
-
-
-def _markdown_anchors(text: str) -> set[str]:
-    text = _without_fences(text)
-    anchors = set(re.findall(r'<a\s+id=["\']([^"\']+)["\']', text))
-    anchors.update(_slugify(m.group(1)) for m in re.finditer(r"^#{1,6}\s+(.+)$", text, re.M))
-    return anchors
-
-
+    sec = _section(_doc("factor_library.md"), "boolean-score", "operators")
+    errors += [m for s, m in (("* 1" not in sec, "factor_library: 布尔计分示例未显式使用 `* 1`"),
+               ("布尔值可直接相加" in sec, "factor_library: 仍宣称布尔值可直接相加")) if s]
 def check_local_links(errors: list[str]) -> None:
-    markdown_files = [
-        ROOT / "README.md",
-        ROOT / "AGENTS.md",
-        ROOT / "ARCHITECTURE.md",
-        *sorted(DOCS_DIR.rglob("*.md")),
-        *sorted(SKILLS_DIR.glob("*/SKILL.md")),
-    ]
-    anchor_cache: dict[Path, set[str]] = {}
-
-    for source in (path for path in markdown_files if path.is_file()):
-        text = _without_fences(source.read_text(encoding="utf-8"))
-        for raw_target in re.findall(r"\[[^\]]+\]\(([^)]+)\)", text):
-            target = raw_target.strip()
-            if target.startswith("<") and target.endswith(">"):
-                target = target[1:-1]
-            if not target or target.startswith(("http://", "https://", "mailto:")):
+    files = (ROOT / "README.md", ROOT / "AGENTS.md", ROOT / "ARCHITECTURE.md",
+             *sorted(DOCS_DIR.rglob("*.md")), *sorted(SKILLS_DIR.glob("*/SKILL.md")))
+    cache: dict[Path, set[str]] = {}
+    for src in (p for p in files if p.is_file()):
+        for raw in re.findall(r"\[[^\]]+\]\(([^)]+)\)", _without_fences(src.read_text("utf-8"))):
+            t = raw.strip().strip("<>") if raw.strip().startswith("<") else raw.strip()
+            if not t or t.startswith(("http://", "https://", "mailto:")):
                 continue
-            target = unquote(target)
-            path_part, _, fragment = target.partition("#")
-            destination = source if not path_part else (source.parent / path_part).resolve()
-            try:
-                destination.relative_to(ROOT)
-            except ValueError:
-                errors.append(f"{source.relative_to(ROOT)}: 链接越出项目 {raw_target}")
-                continue
-            if not destination.exists():
-                errors.append(f"{source.relative_to(ROOT)}: 链接目标不存在 {raw_target}")
-                continue
-            if fragment and destination.suffix == ".md":
-                if destination not in anchor_cache:
-                    anchor_cache[destination] = _markdown_anchors(
-                        destination.read_text(encoding="utf-8")
-                    )
-                if fragment not in anchor_cache[destination]:
-                    errors.append(
-                        f"{source.relative_to(ROOT)}: 目标缺少锚点 #{fragment} ({raw_target})"
-                    )
-
+            part, _, frag = unquote(t).partition("#")
+            dest, rel = ((src.parent / part).resolve() if part else src), src.relative_to(ROOT)
+            if not dest.is_relative_to(ROOT):
+                errors.append(f"{rel}: 链接越出项目 {raw}")
+            elif not dest.exists():
+                errors.append(f"{rel}: 链接目标不存在 {raw}")
+            elif frag and dest.suffix == ".md" and frag not in cache.setdefault(
+                    dest, _markdown_anchors(dest.read_text("utf-8"))):
+                errors.append(f"{rel}: 目标缺少锚点 #{frag} ({raw})")
 
 def main() -> int:
-    if not SKILLS_DIR.is_dir():
-        print(f"跳过：{SKILLS_DIR} 不存在")
+    if not SKILLS_DIR.is_dir() or not (skills := _load_skills()):
+        print(f"跳过：{SKILLS_DIR} 不存在或无项目 skill")
         return 0
-    skills = _load_skills()
-    if not skills:
-        print("跳过：无项目 skill")
-        return 0
-
     errors: list[str] = []
     check_skill_inventory(skills, errors)
     check_cli_flags(skills, errors)
-    check_doc_cli_flags(errors)
-    check_factor_ops(errors)
-    check_select_keys(errors)
-    check_filter_rules(errors)
-    check_condition_keys(errors)
-    check_config_defaults(errors)
-    check_ml_contract(errors)
-    check_factor_arithmetic(errors)
-    check_local_links(errors)
-
-    if errors:
-        print("文档、skill 与代码漂移：")
-        for error in errors:
-            print(f"  - {error}")
-        return 1
-    print(f"OK：{len(skills)} 个 skill、代码契约与本地链接一致")
-    return 0
-
+    for fn in (check_doc_cli_flags, check_factor_ops, check_select_keys, check_filter_rules,
+               check_condition_keys, check_config_defaults, check_ml_contract,
+               check_factor_arithmetic, check_local_links):
+        fn(errors)
+    print("文档、skill 与代码漂移：\n" + "\n".join(f"  - {e}" for e in errors)
+          if errors else f"OK：{len(skills)} 个 skill、代码契约与本地链接一致")
+    return 1 if errors else 0
 
 if __name__ == "__main__":
     sys.exit(main())

@@ -2,38 +2,30 @@ import math
 
 from btcore.constants import COMMISSION_RATE, MIN_COMMISSION, STAMP_TAX_RATE, TRANSFER_FEE_RATE
 
+_DEFAULTS = (
+    ("commission_rate", COMMISSION_RATE), ("min_commission", MIN_COMMISSION),
+    ("stamp_tax_rate", STAMP_TAX_RATE), ("transfer_fee_rate", TRANSFER_FEE_RATE),
+)
+
 
 def make_costs_fn(config: dict):
-    """按 config 生成成本函数；缺省回退到 constants 硬编码费率。
-
-    config 键：commission_rate / min_commission / stamp_tax_rate /
-    transfer_fee_rate。引擎经本函数接线，策略/YAML 可覆盖费率。
-    """
-    commission_rate = float(config.get("commission_rate", COMMISSION_RATE))
-    min_commission = float(config.get("min_commission", MIN_COMMISSION))
-    stamp_tax_rate = float(config.get("stamp_tax_rate", STAMP_TAX_RATE))
-    transfer_fee_rate = float(config.get("transfer_fee_rate", TRANSFER_FEE_RATE))
-
-    # 2026-08 审计补校验：负费率/NaN 此前静默（stamp_tax_rate=-1 直接虚增卖出净额）
-    for key, val in (("commission_rate", commission_rate),
-                     ("min_commission", min_commission),
-                     ("stamp_tax_rate", stamp_tax_rate),
-                     ("transfer_fee_rate", transfer_fee_rate)):
+    """按 config 构造交易成本函数，缺省使用 constants 默认费率。"""
+    vals = []
+    for key, default in _DEFAULTS:
+        val = float(config.get(key, default))
         if not math.isfinite(val) or val < 0:
             raise ValueError(f"{key} 必须是非负有限数值: {val!r}")
+        vals.append(val)
+    comm, min_comm, stamp, xfer = vals
 
     def calc(side: str, turnover: float) -> dict:
-        commission = max(turnover * commission_rate, min_commission)
-        stamp_tax = turnover * stamp_tax_rate if side == "SELL" else 0.0
-        transfer_fee = turnover * transfer_fee_rate
         return {
-            "commission": commission,
-            "stamp_tax": stamp_tax,
-            "transfer_fee": transfer_fee,
+            "commission": max(turnover * comm, min_comm),
+            "stamp_tax": turnover * stamp if side == "SELL" else 0.0,
+            "transfer_fee": turnover * xfer,
         }
 
     return calc
 
 
-# 缺省费率等价物：测试与撮合层共用同一工厂，单一实现
 calc_trade_costs = make_costs_fn({})

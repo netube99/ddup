@@ -3,6 +3,7 @@
 import dataclasses
 import hashlib
 import importlib.metadata
+import inspect
 import json
 import logging
 import math
@@ -12,113 +13,71 @@ from datetime import date, datetime
 from pathlib import Path
 from typing import Any
 
-from btcore.constants import (
-    COMMISSION_RATE,
-    MIN_COMMISSION,
-    STAMP_TAX_RATE,
-    TRANSFER_FEE_RATE,
-)
+from btcore.constants import COMMISSION_RATE, MIN_COMMISSION, STAMP_TAX_RATE, TRANSFER_FEE_RATE
 
 logger = logging.getLogger(__name__)
-MANIFEST_KEY = "_run_manifest"
-MANIFEST_VERSION = 1
+MANIFEST_KEY, MANIFEST_VERSION = "_run_manifest", 1
+_DEFAULTS = {
+    "execution_price": "open", "slippage_ticks": 2, "condition_slippage_ticks": None,
+    "order_volume_ratio": None, "quiet_skips": False, "ml_log": None,
+    "commission_rate": COMMISSION_RATE, "min_commission": MIN_COMMISSION,
+    "stamp_tax_rate": STAMP_TAX_RATE, "transfer_fee_rate": TRANSFER_FEE_RATE,
+}
+_DEPS = ("ddup", "numpy", "pandas", "duckdb", "PyYAML", "numexpr", "onnxruntime")
+_SOURCE_ATTRS = ("db_path", "database_path", "data_path", "path")
+_JSON_KW = {"ensure_ascii": False, "sort_keys": True, "separators": (",", ":")}
 
 
-def build_run_manifest(
-    strategy,
-    *,
-    initial_capital: float,
-    max_positions: int,
-    benchmark: str | None,
-    backend,
-    effective_config: dict | None = None,
-) -> dict:
+def build_run_manifest(strategy, *, initial_capital: float, max_positions: int,
+                       benchmark: str | None, backend,
+                       effective_config: dict | None = None) -> dict:
     """Capture effective declarations and content identities before strategy hooks run."""
-    config = _normalize(strategy.config)
-    config.update({"initial_capital": initial_capital, "max_positions": max_positions})
-    config["benchmark"] = benchmark
-    defaults = {
-        "execution_price": "open",
-        "slippage_ticks": 2,
-        "condition_slippage_ticks": None,
-        "order_volume_ratio": None,
-        "quiet_skips": False,
-        "ml_log": None,
-        "commission_rate": COMMISSION_RATE,
-        "min_commission": MIN_COMMISSION,
-        "stamp_tax_rate": STAMP_TAX_RATE,
-        "transfer_fee_rate": TRANSFER_FEE_RATE,
-    }
-    for key, value in defaults.items():
-        config.setdefault(key, value)
-    config.update(_normalize(effective_config or {}))
-
-    models = []
-    for spec in getattr(strategy, "MODEL_SPECS", None) or []:
-        artifact = Path(spec.artifact)
-        models.append({
-            "name": spec.name,
-            "scope": spec.scope,
-            "artifact": _file_identity(artifact),
-            "features": _normalize(spec.features),
-            "raw_features": _normalize(spec.raw_features),
-            "state_features": _normalize(spec.state_features),
-            "post_transform": spec.post_transform,
-            "scaler_mean": _normalize(spec.scaler_mean),
-            "scaler_std": _normalize(spec.scaler_std),
-            "meta": _normalize(spec.meta),
-            "meta_sha256": _sha256_json(spec.meta),
-        })
-
-    source_path = _source_path(strategy.__class__)
+    config = {**_DEFAULTS, **_normalize(strategy.config), "initial_capital": initial_capital,
+              "max_positions": max_positions, "benchmark": benchmark,
+              **_normalize(effective_config or {})}
+    models = [{
+        "name": s.name, "scope": s.scope,
+        "artifact": {"path": str(p := Path(s.artifact)), "sha256": _sha256_file(p)},
+        "features": _normalize(s.features), "raw_features": _normalize(s.raw_features),
+        "state_features": _normalize(s.state_features), "post_transform": s.post_transform,
+        "scaler_mean": _normalize(s.scaler_mean), "scaler_std": _normalize(s.scaler_std),
+        "meta": _normalize(s.meta), "meta_sha256": _sha256_json(s.meta),
+    } for s in (getattr(strategy, "MODEL_SPECS", None) or [])]
+    cls = strategy.__class__
+    try:
+        src = Path(s).resolve() if (s := inspect.getsourcefile(cls)) else None
+    except (TypeError, OSError):
+        src = None
     nodes = _normalize(getattr(strategy, "FACTOR_NODES", None))
     manifest = {
-        "schema_version": MANIFEST_VERSION,
-        "effective_config": config,
+        "schema_version": MANIFEST_VERSION, "effective_config": config,
         "factor_specs": _normalize(getattr(strategy, "FACTOR_SPECS", [])),
         "filter_rules": _normalize(getattr(strategy, "FILTER_RULES", {})),
-        "factor_nodes": nodes,
-        "factor_nodes_sha256": _sha256_json(nodes),
-        "strategy": {
-            "class": f"{strategy.__class__.__module__}:{strategy.__class__.__qualname__}",
-            "source": _file_identity(source_path) if source_path else None,
-        },
-        "code": {
-            "git_commit": _git_commit(),
-            "engine_sha256": _sha256_file(Path(__file__).with_name("engine.py")),
-            "dependencies": _dependency_versions(),
-        },
-        "models": models,
-        "data_source": _data_source_identity(backend),
+        "factor_nodes": nodes, "factor_nodes_sha256": _sha256_json(nodes),
+        "strategy": {"class": f"{cls.__module__}:{cls.__qualname__}",
+                     "source": {"path": str(src), "sha256": _sha256_file(src)} if src else None},
+        "code": {"git_commit": _git_commit(),
+                 "engine_sha256": _sha256_file(Path(__file__).with_name("engine.py")),
+                 "dependencies": _dependency_versions()},
+        "models": models, "data_source": _data_source_identity(backend),
     }
     manifest["manifest_sha256"] = _sha256_json(manifest)
     return manifest
 
 
-def serialize_run_config(
-    strategy,
-    initial_capital: float,
-    max_positions: int,
-    benchmark: str | None,
-    backend,
-    effective_config: dict | None = None,
-) -> str:
-    """Preserve legacy flat config fields and add the versioned run manifest."""
-    legacy_config = _normalize(strategy.config)
-    if MANIFEST_KEY in legacy_config:
+def serialize_run_config(strategy, initial_capital: float, max_positions: int,
+                         benchmark: str | None, backend,
+                         effective_config: dict | None = None) -> str:
+    """Preserve legacy flat config fields and embed the versioned run manifest."""
+    legacy = _normalize(strategy.config)
+    if MANIFEST_KEY in legacy:
         raise ValueError(f"策略 config 保留键冲突: {MANIFEST_KEY}")
-    legacy_config["initial_capital"] = initial_capital
-    legacy_config["max_positions"] = max_positions
-    legacy_config[MANIFEST_KEY] = build_run_manifest(
-        strategy,
-        initial_capital=initial_capital,
-        max_positions=max_positions,
-        benchmark=benchmark,
-        backend=backend,
-        effective_config=effective_config,
-    )
+    legacy.update(initial_capital=initial_capital, max_positions=max_positions)
+    legacy[MANIFEST_KEY] = build_run_manifest(
+        strategy, initial_capital=initial_capital, max_positions=max_positions,
+        benchmark=benchmark, backend=backend, effective_config=effective_config)
     try:
-        return json.dumps(legacy_config, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        return json.dumps(legacy, **_JSON_KW)
     except (TypeError, ValueError) as exc:
         raise ValueError(f"运行配置不能序列化为 JSON: {exc}") from exc
 
@@ -130,109 +89,70 @@ def _normalize(value: Any) -> Any:
         if not math.isfinite(value):
             raise ValueError(f"运行配置包含非有限数值: {value!r}")
         return value
-    if isinstance(value, Path):
-        return str(value)
-    if isinstance(value, (date, datetime)):
-        return value.isoformat()
+    if isinstance(value, (Path, date, datetime)):
+        return value.isoformat() if isinstance(value, (date, datetime)) else str(value)
     if dataclasses.is_dataclass(value) and not isinstance(value, type):
         return _normalize(dataclasses.asdict(value))
-    if hasattr(value, "item") and callable(value.item):
+    if callable(getattr(value, "item", None)):
         try:
             return _normalize(value.item())
         except (TypeError, ValueError):
             pass
     if isinstance(value, dict):
-        if any(not isinstance(key, str) for key in value):
+        if any(not isinstance(k, str) for k in value):
             raise ValueError("运行配置 mapping 的键必须是字符串")
-        return {key: _normalize(item) for key, item in sorted(value.items())}
+        return {k: _normalize(v) for k, v in sorted(value.items())}
     if isinstance(value, (list, tuple)):
-        return [_normalize(item) for item in value]
+        return [_normalize(v) for v in value]
     raise ValueError(f"运行配置包含不支持的值类型: {type(value).__name__}")
-
-
-def _source_path(cls: type) -> Path | None:
-    try:
-        import inspect
-
-        source = inspect.getsourcefile(cls)
-    except (TypeError, OSError):
-        return None
-    return Path(source).resolve() if source else None
-
-
-def _file_identity(path: Path) -> dict:
-    return {"path": str(path), "sha256": _sha256_file(path) if path.is_file() else None}
 
 
 def _sha256_file(path: Path) -> str | None:
     if not path.is_file():
         return None
-    digest = hashlib.sha256()
-    with path.open("rb") as stream:
-        for block in iter(lambda: stream.read(1024 * 1024), b""):
-            digest.update(block)
-    return digest.hexdigest()
+    with path.open("rb") as f:
+        return hashlib.file_digest(f, "sha256").hexdigest()
 
 
 def _sha256_json(value: Any) -> str:
-    payload = json.dumps(
-        _normalize(value), ensure_ascii=False, sort_keys=True, separators=(",", ":")
-    ).encode("utf-8")
-    return hashlib.sha256(payload).hexdigest()
+    return hashlib.sha256(json.dumps(_normalize(value), **_JSON_KW).encode("utf-8")).hexdigest()
 
 
 def _git_commit() -> str | None:
-    repo = Path(__file__).resolve().parents[1]
     try:
-        result = subprocess.run(
-            ["git", "rev-parse", "HEAD"], cwd=repo, capture_output=True,
-            text=True, check=False, timeout=2,
-        )
+        res = subprocess.run(["git", "rev-parse", "HEAD"], cwd=Path(__file__).resolve().parents[1],
+                             capture_output=True, text=True, check=False, timeout=2)
+        return res.stdout.strip() if res.returncode == 0 else None
     except (OSError, subprocess.TimeoutExpired) as exc:
         logger.warning("无法读取 Git commit，运行清单将记录 null: %s", exc)
         return None
-    return result.stdout.strip() if result.returncode == 0 else None
+
+
+def _pkg_version(pkg: str) -> str | None:
+    try:
+        return importlib.metadata.version(pkg)
+    except importlib.metadata.PackageNotFoundError:
+        return None
 
 
 def _dependency_versions() -> dict[str, str | None]:
-    versions = {}
-    for package in (
-        "ddup", "numpy", "pandas", "duckdb", "PyYAML", "numexpr", "onnxruntime"
-    ):
-        try:
-            versions[package] = importlib.metadata.version(package)
-        except importlib.metadata.PackageNotFoundError:
-            versions[package] = None
-    versions["python"] = sys.version.split()[0]
-    return versions
+    return {**{p: _pkg_version(p) for p in _DEPS}, "python": sys.version.split()[0]}
 
 
 def _data_source_identity(backend) -> dict:
-    attributes = ("db_path", "database_path", "data_path", "path")
-    source = next((getattr(backend, name) for name in attributes
-                   if isinstance(getattr(backend, name, None), (str, Path))), None)
-    snapshot_id = getattr(backend, "snapshot_id", None)
-    source_info = None
-    if source is not None:
-        path = Path(source)
+    src = next((v for a in _SOURCE_ATTRS
+                if isinstance(v := getattr(backend, a, None), (str, Path))), None)
+    snap, info = getattr(backend, "snapshot_id", None), None
+    if src is not None:
+        path = Path(src)
         try:
             stat = path.stat() if path.is_file() else None
         except OSError:
             stat = None
-        source_info = {
-            "path": str(path),
-            "size_bytes": stat.st_size if stat else None,
-            "mtime_ns": stat.st_mtime_ns if stat else None,
-        }
-    if snapshot_id is not None:
-        strength = "provider_snapshot" if snapshot_id else "unknown"
-    elif source_info is not None:
-        strength = "weak"
-    else:
-        strength = "unknown"
-    return {
-        "backend": f"{type(backend).__module__}:{type(backend).__qualname__}",
-        "source": source_info,
-        "snapshot_id": _normalize(snapshot_id) if snapshot_id is not None else None,
-        "identity_strength": strength,
-    }
+        info = {"path": str(path), "size_bytes": stat.st_size if stat else None,
+                "mtime_ns": stat.st_mtime_ns if stat else None}
+    strength = (("provider_snapshot" if snap else "unknown") if snap is not None
+                else ("weak" if info is not None else "unknown"))
+    return {"backend": f"{type(backend).__module__}:{type(backend).__qualname__}",
+            "source": info, "snapshot_id": _normalize(snap) if snap is not None else None,
+            "identity_strength": strength}
